@@ -96,6 +96,42 @@ final class MessageCodec {
                 yield new RData.TXT(strings);
             }
             case RecordType.SOA -> new RData.SOA(r.name(), r.name(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32());
+            case RecordType.DNSKEY -> {
+                if (length < 4) throw new MessageFormatException("DNSKEY data too short");
+                yield new RData.DNSKEY(r.u16(), r.u8(), r.u8(), r.bytes(length - 4));
+            }
+            case RecordType.DS -> {
+                if (length < 4) throw new MessageFormatException("DS data too short");
+                yield new RData.DS(r.u16(), r.u8(), r.u8(), r.bytes(length - 4));
+            }
+            case RecordType.RRSIG -> {
+                if (length < 18) throw new MessageFormatException("RRSIG data too short");
+                int covered = r.u16();
+                int algorithm = r.u8();
+                int labels = r.u8();
+                long originalTtl = r.u32();
+                long expiration = r.u32();
+                long inception = r.u32();
+                int keyTag = r.u16();
+                String signer = r.name();
+                if (r.position() > end) throw new MessageFormatException("RRSIG signer runs past its data");
+                yield new RData.RRSIG(covered, algorithm, labels, originalTtl, expiration, inception, keyTag,
+                        signer, r.bytes(end - r.position()));
+            }
+            case RecordType.NSEC -> {
+                String next = r.name();
+                if (r.position() > end) throw new MessageFormatException("NSEC next name runs past its data");
+                yield new RData.NSEC(next, RData.TypeBitmap.decode(r.bytes(end - r.position())));
+            }
+            case RecordType.NSEC3 -> {
+                int hash = r.u8();
+                int flags = r.u8();
+                int iterations = r.u16();
+                byte[] salt = r.bytes(r.u8());
+                byte[] next = r.bytes(r.u8());
+                if (r.position() > end) throw new MessageFormatException("NSEC3 runs past its data");
+                yield new RData.NSEC3(hash, flags, iterations, salt, next, RData.TypeBitmap.decode(r.bytes(end - r.position())));
+            }
             default -> new RData.Unknown(r.bytes(length));
         };
     }
@@ -113,15 +149,27 @@ final class MessageCodec {
         w.u32(rr.ttl());
         int lengthAt = w.position();
         w.u16(0); // patched below once the data length is known
-        switch (rr.data()) {
+        writeRData(w, rr.data(), false);
+        int length = w.position() - lengthAt - 2;
+        if (length > 0xFFFF) throw new IllegalArgumentException("record data longer than 65535 bytes");
+        w.patchU16(lengthAt, length);
+    }
+
+    /**
+     * Writes record data. In canonical form (RFC 4034 §6.2) names are never compressed and are
+     * lower-cased, except the NSEC next name, which RFC 6840 §5.1 says to leave alone.
+     */
+    private static void writeRData(Writer w, RData data, boolean canonical) {
+        boolean compress = !canonical;
+        switch (data) {
             case RData.A a -> w.bytes(a.address().getAddress());
             case RData.AAAA a -> w.bytes(a.address().getAddress());
-            case RData.NS ns -> w.name(ns.host());
-            case RData.CNAME c -> w.name(c.target());
-            case RData.PTR p -> w.name(p.host());
+            case RData.NS ns -> w.name(ns.host(), compress, canonical);
+            case RData.CNAME c -> w.name(c.target(), compress, canonical);
+            case RData.PTR p -> w.name(p.host(), compress, canonical);
             case RData.MX mx -> {
                 w.u16(mx.preference());
-                w.name(mx.exchange());
+                w.name(mx.exchange(), compress, canonical);
             }
             case RData.TXT txt -> {
                 for (String s : txt.strings()) {
@@ -131,19 +179,79 @@ final class MessageCodec {
                 }
             }
             case RData.SOA soa -> {
-                w.name(soa.mname());
-                w.name(soa.rname());
+                w.name(soa.mname(), compress, canonical);
+                w.name(soa.rname(), compress, canonical);
                 w.u32(soa.serial());
                 w.u32(soa.refresh());
                 w.u32(soa.retry());
                 w.u32(soa.expire());
                 w.u32(soa.minimum());
             }
+            case RData.DNSKEY k -> {
+                w.u16(k.flags());
+                w.u8(k.protocol());
+                w.u8(k.algorithm());
+                w.bytes(k.publicKey());
+            }
+            case RData.DS ds -> {
+                w.u16(ds.keyTag());
+                w.u8(ds.algorithm());
+                w.u8(ds.digestType());
+                w.bytes(ds.digest());
+            }
+            case RData.RRSIG sig -> {
+                writeRrsigHeader(w, sig, canonical);
+                w.bytes(sig.signature());
+            }
+            case RData.NSEC nsec -> {
+                w.name(nsec.next(), false, false); // RFC 4034 §4.1.1: never compressed
+                w.bytes(RData.TypeBitmap.encode(nsec.types()));
+            }
+            case RData.NSEC3 n -> {
+                w.u8(n.hashAlgorithm());
+                w.u8(n.flags());
+                w.u16(n.iterations());
+                w.u8(n.salt().length);
+                w.bytes(n.salt());
+                w.u8(n.nextHash().length);
+                w.bytes(n.nextHash());
+                w.bytes(RData.TypeBitmap.encode(n.types()));
+            }
             case RData.Unknown u -> w.bytes(u.data());
         }
-        int length = w.position() - lengthAt - 2;
-        if (length > 0xFFFF) throw new IllegalArgumentException("record data longer than 65535 bytes");
-        w.patchU16(lengthAt, length);
+    }
+
+    /** The RRSIG fields that precede the signature itself; this is also the start of the signed data. */
+    private static void writeRrsigHeader(Writer w, RData.RRSIG sig, boolean canonical) {
+        w.u16(sig.typeCovered());
+        w.u8(sig.algorithm());
+        w.u8(sig.labels());
+        w.u32(sig.originalTtl());
+        w.u32(sig.expiration());
+        w.u32(sig.inception());
+        w.u16(sig.keyTag());
+        w.name(sig.signer(), false, canonical); // RFC 4034 §3.1.7: never compressed
+    }
+
+    /** Record data in canonical form, for signing, sorting RRsets and DS digests. */
+    static byte[] canonicalRData(RData data) {
+        Writer w = new Writer();
+        writeRData(w, data, true);
+        return w.toByteArray();
+    }
+
+    /** RRSIG data up to but excluding the signature, in canonical form (RFC 4034 §3.1.8.1). */
+    static byte[] canonicalRrsigHeader(RData.RRSIG sig) {
+        Writer w = new Writer();
+        writeRrsigHeader(w, sig, true);
+        return w.toByteArray();
+    }
+
+    /** A name as uncompressed, lower-cased wire bytes. */
+    static byte[] canonicalName(String name) {
+        Writer w = new Writer();
+        w.name(name, false, true);
+        return w.toByteArray();
     }
 
     /** Bounds-checked reads over a received message. */
@@ -280,17 +388,28 @@ final class MessageCodec {
 
         /** Writes a name, replacing its longest already-written suffix with a pointer. */
         void name(String name) {
+            name(name, true, false);
+        }
+
+        void name(String name, boolean compress, boolean lowercase) {
             List<byte[]> labels = Names.toWireLabels(name);
             for (int i = 0; i < labels.size(); i++) {
                 String suffix = suffixKey(labels, i);
-                Integer earlier = suffixes.get(suffix);
+                Integer earlier = compress ? suffixes.get(suffix) : null;
                 if (earlier != null) {
                     u16(0xC000 | earlier);
                     return;
                 }
-                if (pos <= MAX_POINTER) suffixes.put(suffix, pos);
-                u8(labels.get(i).length);
-                bytes(labels.get(i));
+                if (compress && pos <= MAX_POINTER) suffixes.put(suffix, pos);
+                byte[] label = labels.get(i);
+                u8(label.length);
+                if (lowercase) {
+                    label = label.clone();
+                    for (int j = 0; j < label.length; j++) {
+                        if (label[j] >= 'A' && label[j] <= 'Z') label[j] += 32;
+                    }
+                }
+                bytes(label);
             }
             u8(0);
         }

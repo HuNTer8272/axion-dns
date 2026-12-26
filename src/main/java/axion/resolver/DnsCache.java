@@ -49,9 +49,14 @@ public final class DnsCache {
 
     /** Caches one RRset for the smallest TTL in it. Records with TTL 0 are not cached. */
     public void put(String name, int type, List<ResourceRecord> records) {
+        put(name, type, records, List.of());
+    }
+
+    /** As above, with authority records that belong to the answer, such as a wildcard's NSEC proof. */
+    public void put(String name, int type, List<ResourceRecord> records, List<ResourceRecord> authority) {
         if (records.isEmpty()) return;
         long ttl = Math.min(MAX_TTL_SECONDS, records.stream().mapToLong(ResourceRecord::ttl).min().orElse(0));
-        store(key(name, type), Rcode.NOERROR, records, List.of(), ttl);
+        store(key(name, type), Rcode.NOERROR, records, List.copyOf(authority), ttl);
     }
 
     /**
@@ -59,10 +64,18 @@ public final class DnsCache {
      * as RFC 2308 §5 asks.
      */
     public void putNegative(String name, int type, int rcode, ResourceRecord soa) {
+        putNegative(name, type, rcode, soa, List.of());
+    }
+
+    /** As above, also keeping the DNSSEC records (NSEC, NSEC3, RRSIG) that prove the denial. */
+    public void putNegative(String name, int type, int rcode, ResourceRecord soa, List<ResourceRecord> proof) {
         if (soa == null || !(soa.data() instanceof RData.SOA data)) return;
         long ttl = Math.min(MAX_NEGATIVE_TTL_SECONDS, Math.min(soa.ttl(), data.minimum()));
         String key = rcode == Rcode.NXDOMAIN ? key(name, ANY_TYPE) : key(name, type);
-        store(key, rcode, List.of(), List.of(soa.withTtl(ttl)), ttl);
+        List<ResourceRecord> authority = new java.util.ArrayList<>();
+        authority.add(soa.withTtl(ttl));
+        authority.addAll(proof);
+        store(key, rcode, List.of(), authority, ttl);
     }
 
     /** Looks up an answer and counts it as a hit or miss. */

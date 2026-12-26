@@ -40,6 +40,46 @@ class MessageCodecTest {
     }
 
     @Test
+    void dnssecRecordsSurviveARoundTrip() {
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) (i * 7);
+        Message original = response().answers(List.of(
+                ResourceRecord.of("example.test.", 3600, new RData.DNSKEY(257, 3, 15, key)),
+                ResourceRecord.of("example.test.", 3600, new RData.DS(12345, 13, 2, new byte[32])),
+                ResourceRecord.of("example.test.", 3600, new RData.RRSIG(RecordType.A, 13, 2, 3600,
+                        1_800_000_000L, 1_700_000_000L, 12345, "example.test.", new byte[64])),
+                ResourceRecord.of("example.test.", 300, new RData.NSEC("www.example.test.",
+                        java.util.Set.of(RecordType.A, RecordType.NS, RecordType.SOA, RecordType.RRSIG, RecordType.NSEC,
+                                RecordType.DNSKEY, 1234))),
+                ResourceRecord.of("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.test.", 300, new RData.NSEC3(1, 1, 12,
+                        new byte[] {(byte) 0xaa, (byte) 0xbb}, new byte[20], java.util.Set.of(RecordType.A, RecordType.RRSIG)))))
+                .addAdditional(ResourceRecord.opt(1232, true))
+                .authenticData(true).checkingDisabled(true)
+                .build();
+
+        Message decoded = Message.parse(original.encode());
+
+        assertEquals(original, decoded);
+        assertTrue(decoded.dnssecOk());
+        assertTrue(decoded.header().authenticData());
+        assertTrue(decoded.header().checkingDisabled());
+    }
+
+    @Test
+    void rrsigSignerAndNsecNextAreNeverCompressed() {
+        // RFC 4034 §6.2 / RFC 3597: these names must stay uncompressed so signatures can be checked.
+        Message m = response().answers(List.of(
+                ResourceRecord.of("example.test.", 300, new RData.NSEC("example.test.", java.util.Set.of(RecordType.A))),
+                ResourceRecord.of("example.test.", 300, new RData.RRSIG(RecordType.A, 13, 2, 300,
+                        1_800_000_000L, 1_700_000_000L, 1, "example.test.", new byte[] {1})))).build();
+        byte[] wire = m.encode();
+        String text = new String(wire, java.nio.charset.StandardCharsets.ISO_8859_1);
+        int full = 0;
+        for (int i = text.indexOf("\u0007example"); i >= 0; i = text.indexOf("\u0007example", i + 1)) full++;
+        assertEquals(3, full, "question name, then NSEC next and RRSIG signer written out in full");
+    }
+
+    @Test
     void repeatedNamesAreCompressedToPointers() {
         Message m = Message.builder().id(1).response(true)
                 .question(new Question("www.example.test.", RecordType.A))

@@ -1,8 +1,12 @@
 package axion.protocol;
 
-/** The fixed 12-byte message header (RFC 1035 §4.1.1), minus the section counts. */
+/**
+ * The fixed 12-byte message header (RFC 1035 §4.1.1), minus the section counts, including the
+ * DNSSEC AD (authentic data) and CD (checking disabled) bits from RFC 4035 §3.2.
+ */
 public record Header(int id, boolean response, int opcode, boolean authoritative, boolean truncated,
-                     boolean recursionDesired, boolean recursionAvailable, int rcode) {
+                     boolean recursionDesired, boolean recursionAvailable, boolean authenticData,
+                     boolean checkingDisabled, int rcode) {
 
     public static final int OPCODE_QUERY = 0;
 
@@ -19,6 +23,8 @@ public record Header(int id, boolean response, int opcode, boolean authoritative
         if (truncated) flags |= 0x0200;
         if (recursionDesired) flags |= 0x0100;
         if (recursionAvailable) flags |= 0x0080;
+        if (authenticData) flags |= 0x0020;
+        if (checkingDisabled) flags |= 0x0010;
         return flags;
     }
 
@@ -30,6 +36,8 @@ public record Header(int id, boolean response, int opcode, boolean authoritative
                 (flags & 0x0200) != 0,
                 (flags & 0x0100) != 0,
                 (flags & 0x0080) != 0,
+                (flags & 0x0020) != 0,
+                (flags & 0x0010) != 0,
                 flags & 0xF);
     }
 }

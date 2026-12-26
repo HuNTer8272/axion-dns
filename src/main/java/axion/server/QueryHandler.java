@@ -3,6 +3,7 @@ package axion.server;
 import java.io.IOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.Predicate;
@@ -30,6 +31,7 @@ public final class QueryHandler {
     private static final Logger LOG = Logger.getLogger(QueryHandler.class.getName());
     private static final int EDNS_PAYLOAD = 1232;
     private static final int MAX_TCP_MESSAGE = 65_535;
+    private static final int TRANSFER_BATCH = 100;
 
     /** Loopback and private-network clients: the safe default for who may use recursion. */
     public static final Predicate<InetAddress> PRIVATE_CLIENTS = a -> a.isLoopbackAddress()
@@ -40,39 +42,70 @@ public final class QueryHandler {
     private final List<Zone> zones;
     private final Resolver resolver;
     private final Predicate<InetAddress> recursionAllowed;
+    private final Predicate<InetAddress> transferAllowed;
     private final Stats stats;
+
+    /** How a request arrived, which decides size limits, logging, and whether a zone transfer is possible. */
+    public enum Protocol { UDP, TCP, TLS, HTTPS }
+
+    public QueryHandler(List<Zone> zones, Resolver resolver, Predicate<InetAddress> recursionAllowed, Stats stats) {
+        this(zones, resolver, recursionAllowed, InetAddress::isLoopbackAddress, stats);
+    }
 
     /**
      * @param resolver         null for an authoritative-only server
      * @param recursionAllowed which clients may use the resolver; open resolvers get abused for DDoS
+     * @param transferAllowed  which clients may copy whole zones with AXFR
      */
-    public QueryHandler(List<Zone> zones, Resolver resolver, Predicate<InetAddress> recursionAllowed, Stats stats) {
+    public QueryHandler(List<Zone> zones, Resolver resolver, Predicate<InetAddress> recursionAllowed,
+                        Predicate<InetAddress> transferAllowed, Stats stats) {
         // Most specific zone first, so a child zone wins over its parent.
         this.zones = zones.stream().sorted(Comparator.comparingInt((Zone z) -> -labelCount(z))).toList();
         this.resolver = resolver;
         this.recursionAllowed = recursionAllowed;
+        this.transferAllowed = transferAllowed;
         this.stats = stats;
     }
 
-    /**
-     * Handles one request off the wire.
-     *
-     * @return the encoded response, or null when nothing should be sent back
-     */
+    /** Handles one request off the wire. Returns the encoded response, or null to send nothing. */
     public byte[] handle(byte[] request, InetAddress client, boolean udp) {
+        return handle(request, client, udp ? Protocol.UDP : Protocol.TCP);
+    }
+
+    public byte[] handle(byte[] request, InetAddress client, Protocol protocol) {
+        List<byte[]> out = handleStream(request, client, protocol);
+        return out.isEmpty() ? null : out.getFirst();
+    }
+
+    /**
+     * Handles one request and returns every message to send back: one for a normal query, many
+     * for a zone transfer, none if the request should be ignored.
+     */
+    public List<byte[]> handleStream(byte[] request, InetAddress client, Protocol protocol) {
         long start = System.nanoTime();
         Message query;
         try {
             query = Message.parse(request);
         } catch (MessageFormatException e) {
             stats.malformed();
-            return formatError(request);
+            byte[] error = formatError(request);
+            return error == null ? List.of() : List.of(error);
         }
-        if (query.header().response()) return null; // never answer a response: that is how reflection loops start
+        if (query.header().response()) return List.of(); // never answer a response: that is how reflection loops start
+
+        Question q = query.question();
+        if (q != null && q.type() == RecordType.AXFR && protocol != Protocol.UDP && protocol != Protocol.HTTPS) {
+            List<byte[]> transfer = transfer(query, client);
+            if (transfer != null) {
+                log(client, protocol, query, Rcode.NOERROR, transfer.size(), "message", false, System.nanoTime() - start);
+                stats.answered(Rcode.NOERROR, System.nanoTime() - start);
+                return transfer;
+            }
+        }
 
         Message response = answer(query, client);
         byte[] out = response.encode();
-        int limit = udp ? query.maxUdpPayload() : MAX_TCP_MESSAGE;
+        int limit = protocol == Protocol.UDP ? query.maxUdpPayload() : MAX_TCP_MESSAGE;
         boolean truncated = out.length > limit;
         if (truncated) {
             stats.truncated();
@@ -80,13 +113,16 @@ public final class QueryHandler {
         }
         long elapsed = System.nanoTime() - start;
         stats.answered(response.rcode(), elapsed);
-        if (LOG.isLoggable(Level.INFO)) {
-            int count = response.answers().size();
-            LOG.info(String.format("%-15s %s %s -> %s, %d answer%s%s, %.1f ms", client.getHostAddress(),
-                    udp ? "udp" : "tcp", describe(query), Rcode.toString(response.rcode()),
-                    count, count == 1 ? "" : "s", truncated ? " (truncated)" : "", elapsed / 1e6));
-        }
-        return out;
+        log(client, protocol, query, response.rcode(), response.answers().size(), "answer", truncated, elapsed);
+        return List.of(out);
+    }
+
+    private static void log(InetAddress client, Protocol protocol, Message query, int rcode, int count, String unit,
+                            boolean truncated, long nanos) {
+        if (!LOG.isLoggable(Level.INFO)) return;
+        LOG.info(String.format("%-15s %-5s %s -> %s, %d %s%s%s, %.1f ms", client.getHostAddress(),
+                protocol.name().toLowerCase(java.util.Locale.ROOT), describe(query), Rcode.toString(rcode),
+                count, unit, count == 1 ? "" : "s", truncated ? " (truncated)" : "", nanos / 1e6));
     }
 
     /** Builds the response message for a parsed query. */
@@ -98,15 +134,19 @@ public final class QueryHandler {
                 .response(true)
                 .opcode(h.opcode())
                 .recursionDesired(h.recursionDesired())
+                .checkingDisabled(h.checkingDisabled())
                 .recursionAvailable(canRecurse);
         boolean edns = query.opt().isPresent();
+        boolean dnssecOk = query.dnssecOk();
 
-        if (h.opcode() != Header.OPCODE_QUERY) return finish(r.rcode(Rcode.NOTIMP), edns);
-        if (query.questions().size() != 1) return finish(r.rcode(Rcode.FORMERR), edns);
+        if (h.opcode() != Header.OPCODE_QUERY) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (query.questions().size() != 1) return finish(r.rcode(Rcode.FORMERR), edns, dnssecOk);
         Question q = query.question();
         r.question(q);
-        if (q.dnsClass() != DnsClass.IN && q.dnsClass() != DnsClass.ANY) return finish(r.rcode(Rcode.NOTIMP), edns);
-        if (q.type() == RecordType.OPT) return finish(r.rcode(Rcode.FORMERR), edns);
+        if (q.dnsClass() != DnsClass.IN && q.dnsClass() != DnsClass.ANY) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (q.type() == RecordType.OPT) return finish(r.rcode(Rcode.FORMERR), edns, dnssecOk);
+        if (q.type() == RecordType.IXFR) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (q.type() == RecordType.AXFR) return finish(r.rcode(Rcode.REFUSED), edns, dnssecOk); // TCP transfers never get here
 
         LookupResult result;
         Zone zone = zoneFor(q.name());
@@ -114,25 +154,57 @@ public final class QueryHandler {
             result = zone.lookup(q.name(), q.type());
         } else if (canRecurse && h.recursionDesired()) {
             try {
-                result = resolver.resolve(q);
+                result = resolver.resolve(q, h.checkingDisabled());
             } catch (IOException | RuntimeException e) {
                 LOG.warning("resolution failed for " + q + ": " + e.getMessage());
                 result = LookupResult.serverFailure();
             }
         } else {
-            return finish(r.rcode(Rcode.REFUSED), edns);
+            return finish(r.rcode(Rcode.REFUSED), edns, dnssecOk);
         }
 
+        // RFC 6840 §5.7-5.8: set AD only for clients that showed they understand it.
+        boolean ad = result.authenticated() && (dnssecOk || h.authenticData());
         r.rcode(result.rcode())
                 .authoritative(result.authoritative())
-                .answers(result.answers())
-                .authority(result.authority())
-                .additional(result.additional());
-        return finish(r, edns);
+                .authenticData(ad)
+                .answers(forClient(result.answers(), q.type(), dnssecOk))
+                .authority(forClient(result.authority(), q.type(), dnssecOk))
+                .additional(forClient(result.additional(), q.type(), dnssecOk));
+        return finish(r, edns, dnssecOk);
     }
 
-    private static Message finish(Message.Builder r, boolean edns) {
-        if (edns) r.addAdditional(ResourceRecord.opt(EDNS_PAYLOAD));
+    /** RFC 4035 §3.2.1: DNSSEC records go only to clients that set DO, unless they asked for that type. */
+    private static List<ResourceRecord> forClient(List<ResourceRecord> records, int qtype, boolean dnssecOk) {
+        if (dnssecOk) return records;
+        return records.stream().filter(rr -> !RecordType.isDnssec(rr.type()) || rr.type() == qtype).toList();
+    }
+
+    /** An AXFR stream for an exact zone apex, or null if the client may not have it. */
+    private List<byte[]> transfer(Message query, InetAddress client) {
+        Question q = query.question();
+        Zone zone = zoneFor(q.name());
+        if (zone == null || !Names.equal(zone.origin(), q.name()) || !transferAllowed.test(client)) return null;
+        List<byte[]> out = new ArrayList<>();
+        List<ResourceRecord> batch = new ArrayList<>();
+        for (ResourceRecord rr : zone.transferRecords()) {
+            batch.add(rr);
+            if (batch.size() >= TRANSFER_BATCH) {
+                out.add(transferMessage(query, batch));
+                batch.clear();
+            }
+        }
+        if (!batch.isEmpty()) out.add(transferMessage(query, batch));
+        return out;
+    }
+
+    private static byte[] transferMessage(Message query, List<ResourceRecord> records) {
+        return Message.builder().id(query.id()).response(true).authoritative(true)
+                .question(query.question()).answers(records).build().encode();
+    }
+
+    private static Message finish(Message.Builder r, boolean edns, boolean dnssecOk) {
+        if (edns) r.addAdditional(ResourceRecord.opt(EDNS_PAYLOAD, dnssecOk));
         return r.build();
     }
 

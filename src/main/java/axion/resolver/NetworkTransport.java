@@ -12,13 +12,17 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import axion.protocol.Message;
 import axion.protocol.MessageFormatException;
 import axion.protocol.Names;
 import axion.protocol.Question;
 import axion.protocol.Rcode;
+import axion.protocol.RecordType;
+import axion.protocol.ResourceRecord;
 
 /**
  * Real DNS over UDP, falling back to TCP when a response comes back truncated (RFC 7766).
@@ -69,27 +73,65 @@ public final class NetworkTransport implements Transport {
         try (Socket socket = new Socket()) {
             socket.connect(server, millis);
             socket.setSoTimeout(millis);
-            byte[] out = query.encode();
-            DataOutputStream output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-            output.writeShort(out.length);
-            output.write(out);
-            output.flush();
-            DataInputStream input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
-            int length = input.readUnsignedShort();
-            byte[] data = input.readNBytes(length);
-            if (data.length != length) throw new EOFException("connection closed mid-response");
-            Message response;
-            try {
-                response = Message.parse(data);
-            } catch (MessageFormatException e) {
-                throw new IOException("malformed response from " + server + ": " + e.getMessage(), e);
-            }
-            if (!matches(query, response)) throw new IOException("response from " + server + " does not match the query");
-            return response;
+            return overStream(socket, query, server.toString());
         }
     }
 
-    static boolean matches(Message query, Message response) {
+    /**
+     * A zone transfer (RFC 5936): one query over TCP, answered by a stream of messages that
+     * starts and ends with the zone's SOA record.
+     */
+    public List<ResourceRecord> transfer(Message query, InetSocketAddress server) throws IOException {
+        int millis = (int) timeout.toMillis();
+        try (Socket socket = new Socket()) {
+            socket.connect(server, millis);
+            socket.setSoTimeout(millis);
+            send(socket, query);
+            DataInputStream input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            List<ResourceRecord> records = new ArrayList<>();
+            int soas = 0;
+            while (soas < 2) {
+                Message m = receive(input, server.toString());
+                if (m.id() != query.id()) throw new IOException("transfer message with the wrong ID");
+                if (m.rcode() != Rcode.NOERROR) throw new IOException("transfer refused: " + Rcode.toString(m.rcode()));
+                if (m.answers().isEmpty()) throw new IOException("empty transfer message");
+                for (ResourceRecord rr : m.answers()) {
+                    records.add(rr);
+                    if (rr.type() == RecordType.SOA) soas++;
+                }
+            }
+            return records;
+        }
+    }
+
+    /** Sends one length-prefixed query over a connected stream and reads the matching response. */
+    public static Message overStream(Socket socket, Message query, String server) throws IOException {
+        send(socket, query);
+        Message response = receive(new DataInputStream(new BufferedInputStream(socket.getInputStream())), server);
+        if (!matches(query, response)) throw new IOException("response from " + server + " does not match the query");
+        return response;
+    }
+
+    private static void send(Socket socket, Message query) throws IOException {
+        byte[] out = query.encode();
+        DataOutputStream output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+        output.writeShort(out.length);
+        output.write(out);
+        output.flush();
+    }
+
+    private static Message receive(DataInputStream input, String server) throws IOException {
+        int length = input.readUnsignedShort();
+        byte[] data = input.readNBytes(length);
+        if (data.length != length) throw new EOFException("connection closed mid-response");
+        try {
+            return Message.parse(data);
+        } catch (MessageFormatException e) {
+            throw new IOException("malformed response from " + server + ": " + e.getMessage(), e);
+        }
+    }
+
+    public static boolean matches(Message query, Message response) {
         if (!response.header().response() || response.id() != query.id()) return false;
         Question asked = query.question();
         Question got = response.question();

@@ -12,18 +12,25 @@ import axion.protocol.Rcode;
 import axion.protocol.RecordType;
 import axion.protocol.ResourceRecord;
 
-/** Sends questions to upstream resolvers (such as 1.1.1.1) and caches what they say. */
+/**
+ * Sends questions to upstream resolvers (such as 1.1.1.1) and caches what they say. Upstreams
+ * can be reached over plain DNS, DNS over TLS or DNS over HTTPS; the encrypted ones keep the
+ * queries private from anyone on the network path.
+ */
 public final class ForwardingResolver implements Resolver {
-    private final List<InetSocketAddress> upstreams;
-    private final Transport transport;
+    private final List<Upstream> upstreams;
     private final DnsCache cache;
     private final SecureRandom random = new SecureRandom();
 
-    public ForwardingResolver(List<InetSocketAddress> upstreams, Transport transport, DnsCache cache) {
+    public ForwardingResolver(List<Upstream> upstreams, DnsCache cache) {
         if (upstreams.isEmpty()) throw new IllegalArgumentException("need at least one upstream");
         this.upstreams = List.copyOf(upstreams);
-        this.transport = transport;
         this.cache = cache;
+    }
+
+    /** Plain-DNS upstreams, all reached through one transport. */
+    public static ForwardingResolver plain(List<InetSocketAddress> servers, Transport transport, DnsCache cache) {
+        return new ForwardingResolver(servers.stream().map(s -> Upstream.plain(s, transport)).toList(), cache);
     }
 
     @Override
@@ -33,12 +40,12 @@ public final class ForwardingResolver implements Resolver {
             return new LookupResult(hit.get().rcode(), false, hit.get().records(), hit.get().authority(), List.of());
         }
         IOException failure = null;
-        for (InetSocketAddress upstream : upstreams) {
+        for (Upstream upstream : upstreams) {
             Message query = Message.query(random.nextInt(0x10000), q.name(), q.type(), true)
                     .toBuilder().addAdditional(ResourceRecord.opt(1232)).build();
             Message response;
             try {
-                response = transport.exchange(query, upstream);
+                response = upstream.exchange(query);
             } catch (IOException e) {
                 failure = e;
                 continue;

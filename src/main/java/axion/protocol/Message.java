@@ -52,6 +52,11 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
         return additional.stream().filter(rr -> rr.type() == RecordType.OPT).findFirst();
     }
 
+    /** True if the sender set the EDNS DO bit, asking for DNSSEC records (RFC 3225). */
+    public boolean dnssecOk() {
+        return opt().map(o -> (o.ttl() & ResourceRecord.DO_BIT) != 0).orElse(false);
+    }
+
     /** How large a UDP response the sender says it can take. */
     public int maxUdpPayload() {
         return opt().map(o -> Math.clamp(o.dnsClass(), CLASSIC_UDP_LIMIT, MAX_EDNS_UDP_LIMIT))
@@ -71,6 +76,8 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
                 .truncated(header.truncated())
                 .recursionDesired(header.recursionDesired())
                 .recursionAvailable(header.recursionAvailable())
+                .authenticData(header.authenticData())
+                .checkingDisabled(header.checkingDisabled())
                 .rcode(header.rcode())
                 .questions(questions)
                 .answers(answers)
@@ -91,6 +98,8 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
         if (header.truncated()) sb.append(" tc");
         if (header.recursionDesired()) sb.append(" rd");
         if (header.recursionAvailable()) sb.append(" ra");
+        if (header.authenticData()) sb.append(" ad");
+        if (header.checkingDisabled()) sb.append(" cd");
         sb.append("; QUERY: ").append(questions.size())
                 .append(", ANSWER: ").append(answers.size())
                 .append(", AUTHORITY: ").append(authority.size())
@@ -122,6 +131,8 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
         private boolean truncated;
         private boolean recursionDesired;
         private boolean recursionAvailable;
+        private boolean authenticData;
+        private boolean checkingDisabled;
         private int rcode = Rcode.NOERROR;
         private final List<Question> questions = new ArrayList<>();
         private final List<ResourceRecord> answers = new ArrayList<>();
@@ -137,6 +148,8 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
         public Builder truncated(boolean value) { this.truncated = value; return this; }
         public Builder recursionDesired(boolean value) { this.recursionDesired = value; return this; }
         public Builder recursionAvailable(boolean value) { this.recursionAvailable = value; return this; }
+        public Builder authenticData(boolean value) { this.authenticData = value; return this; }
+        public Builder checkingDisabled(boolean value) { this.checkingDisabled = value; return this; }
         public Builder rcode(int value) { this.rcode = value; return this; }
 
         public Builder question(Question q) { questions.clear(); questions.add(q); return this; }
@@ -148,7 +161,7 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
 
         public Message build() {
             Header header = new Header(id, response, opcode, authoritative, truncated,
-                    recursionDesired, recursionAvailable, rcode);
+                    recursionDesired, recursionAvailable, authenticData, checkingDisabled, rcode);
             return new Message(header, questions, answers, authority, additional);
         }
     }

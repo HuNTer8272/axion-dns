@@ -206,4 +206,41 @@ class RecursiveResolverTest {
         RecursiveResolver withDeadRoot = new RecursiveResolver(network, cache, List.of(ip("10.9.9.9"), ip("10.0.0.1")), 53);
         assertEquals(List.of("192.0.2.80"), data(withDeadRoot.resolve(new Question("www.example.test.", RecordType.A))));
     }
+
+    private static final String V6_TLD = """
+            $ORIGIN test.
+            $TTL 1d
+            @                      SOA  ns.nic hostmaster 1 1800 900 604800 3600
+            @                      NS   ns.nic
+            ns.nic                 A    10.0.0.2
+            six                    NS   ns.six
+            ns.six                 AAAA fd00::6   ; reachable over IPv6 only
+            """;
+    private static final String SIX = """
+            $ORIGIN six.test.
+            $TTL 1h
+            @                      SOA  ns hostmaster 1 1800 900 604800 300
+            @                      NS   ns
+            ns                     AAAA fd00::6
+            www                    A    192.0.2.66
+            """;
+
+    @Test
+    void usesIpv6GlueWhenEnabled() throws IOException, ZoneParseException {
+        network.add("10.0.0.2", V6_TLD);
+        network.servers.put(RData.AAAA.parse("fd00::6").address(),
+                new QueryHandler(List.of(ZoneParser.parse(SIX, null, "six")), null, a -> false, new Stats()));
+        RecursiveResolver v6 = new RecursiveResolver(network, cache, List.of(ip("10.0.0.1")), 53, true);
+        assertEquals(List.of("192.0.2.66"), data(v6.resolve(new Question("www.six.test.", RecordType.A))));
+        assertTrue(network.log.contains("fd00:0:0:0:0:0:0:6 www.six.test."), network.log.toString());
+    }
+
+    @Test
+    void ignoresIpv6GlueWhenDisabled() throws ZoneParseException {
+        network.add("10.0.0.2", V6_TLD);
+        network.servers.put(RData.AAAA.parse("fd00::6").address(),
+                new QueryHandler(List.of(ZoneParser.parse(SIX, null, "six")), null, a -> false, new Stats()));
+        assertThrows(ResolutionException.class, () -> resolver.resolve(new Question("www.six.test.", RecordType.A)));
+        assertTrue(network.log.stream().noneMatch(line -> line.startsWith("fd00")), network.log.toString());
+    }
 }

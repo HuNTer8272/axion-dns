@@ -7,9 +7,16 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -147,6 +154,36 @@ public final class ZoneParser {
                 yield new RData.SOA(name(f.get(0)), name(f.get(1)), unsigned(f.get(2), 0xFFFFFFFFL, "serial"),
                         parseTtl(f.get(3)), parseTtl(f.get(4)), parseTtl(f.get(5)), parseTtl(f.get(6)));
             }
+            case RecordType.DNSKEY -> {
+                List<String> f = atLeast(fields, 4, type);
+                yield new RData.DNSKEY((int) unsigned(f.get(0), 0xFFFF, "DNSKEY flags"),
+                        (int) unsigned(f.get(1), 0xFF, "DNSKEY protocol"),
+                        (int) unsigned(f.get(2), 0xFF, "DNSKEY algorithm"), base64(f.subList(3, f.size())));
+            }
+            case RecordType.DS -> {
+                List<String> f = atLeast(fields, 4, type);
+                yield new RData.DS((int) unsigned(f.get(0), 0xFFFF, "DS key tag"),
+                        (int) unsigned(f.get(1), 0xFF, "DS algorithm"),
+                        (int) unsigned(f.get(2), 0xFF, "DS digest type"), hex(String.join("", f.subList(3, f.size()))));
+            }
+            case RecordType.RRSIG -> {
+                List<String> f = atLeast(fields, 9, type);
+                yield new RData.RRSIG(RecordType.parse(f.get(0)), (int) unsigned(f.get(1), 0xFF, "RRSIG algorithm"),
+                        (int) unsigned(f.get(2), 0xFF, "RRSIG labels"), parseTtl(f.get(3)),
+                        signatureTime(f.get(4)), signatureTime(f.get(5)),
+                        (int) unsigned(f.get(6), 0xFFFF, "RRSIG key tag"), name(f.get(7)), base64(f.subList(8, f.size())));
+            }
+            case RecordType.NSEC -> {
+                List<String> f = atLeast(fields, 1, type);
+                yield new RData.NSEC(name(f.get(0)), types(f.subList(1, f.size())));
+            }
+            case RecordType.NSEC3 -> {
+                List<String> f = atLeast(fields, 5, type);
+                yield new RData.NSEC3((int) unsigned(f.get(0), 0xFF, "NSEC3 algorithm"),
+                        (int) unsigned(f.get(1), 0xFF, "NSEC3 flags"), (int) unsigned(f.get(2), 0xFFFF, "NSEC3 iterations"),
+                        f.get(3).equals("-") ? new byte[0] : hex(f.get(3)), RData.Base32Hex.decode(f.get(4)),
+                        types(f.subList(5, f.size())));
+            }
             default -> throw new IllegalArgumentException(RecordType.toString(type) + " records are not supported in zone files");
         };
     }
@@ -183,6 +220,46 @@ public final class ZoneParser {
         }
         return fields.stream().map(Token::text).toList();
     }
+
+    private static List<String> atLeast(List<Token> fields, int count, int type) {
+        if (fields.size() < count) {
+            throw new IllegalArgumentException(RecordType.toString(type) + " takes at least " + count + " fields, found " + fields.size());
+        }
+        return fields.stream().map(Token::text).toList();
+    }
+
+    /** Base64 may be split across several fields (and lines, inside parentheses). */
+    private static byte[] base64(List<String> parts) {
+        try {
+            return Base64.getDecoder().decode(String.join("", parts));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("bad base64 data");
+        }
+    }
+
+    private static byte[] hex(String text) {
+        try {
+            return HexFormat.of().parseHex(text);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("bad hex data: " + text);
+        }
+    }
+
+    private static Set<Integer> types(List<String> names) {
+        Set<Integer> types = new TreeSet<>();
+        for (String n : names) types.add(RecordType.parse(n));
+        return types;
+    }
+
+    /** RRSIG times are YYYYMMDDHHmmSS in UTC, or plain seconds since 1970 (RFC 4034 §3.2). */
+    private static long signatureTime(String text) {
+        if (text.length() == 14 && text.chars().allMatch(Character::isDigit)) {
+            return LocalDateTime.parse(text, SIGNATURE_TIME).toEpochSecond(ZoneOffset.UTC);
+        }
+        return unsigned(text, 0xFFFFFFFFL, "signature time");
+    }
+
+    private static final DateTimeFormatter SIGNATURE_TIME = DateTimeFormatter.ofPattern("uuuuMMddHHmmss");
 
     private static String argument(List<Token> t, String directive) {
         if (t.size() != 2) throw new IllegalArgumentException(directive + " takes one argument");

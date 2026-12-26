@@ -14,11 +14,22 @@ public final class RecordType {
     public static final int TXT = 16;
     public static final int AAAA = 28;
     public static final int OPT = 41;
+    public static final int DS = 43;
+    public static final int RRSIG = 46;
+    public static final int NSEC = 47;
+    public static final int DNSKEY = 48;
+    public static final int NSEC3 = 50;
+    public static final int NSEC3PARAM = 51;
+    public static final int IXFR = 251;
+    public static final int AXFR = 252;
     public static final int ANY = 255;
 
-    private static final Map<Integer, String> NAMES = Map.of(
-            A, "A", NS, "NS", CNAME, "CNAME", SOA, "SOA", PTR, "PTR",
-            MX, "MX", TXT, "TXT", AAAA, "AAAA", OPT, "OPT", ANY, "ANY");
+    private static final Map<Integer, String> NAMES = Map.ofEntries(
+            Map.entry(A, "A"), Map.entry(NS, "NS"), Map.entry(CNAME, "CNAME"), Map.entry(SOA, "SOA"),
+            Map.entry(PTR, "PTR"), Map.entry(MX, "MX"), Map.entry(TXT, "TXT"), Map.entry(AAAA, "AAAA"),
+            Map.entry(OPT, "OPT"), Map.entry(DS, "DS"), Map.entry(RRSIG, "RRSIG"), Map.entry(NSEC, "NSEC"),
+            Map.entry(DNSKEY, "DNSKEY"), Map.entry(NSEC3, "NSEC3"), Map.entry(NSEC3PARAM, "NSEC3PARAM"),
+            Map.entry(IXFR, "IXFR"), Map.entry(AXFR, "AXFR"), Map.entry(ANY, "ANY"));
 
     private RecordType() {}
 
@@ -42,5 +53,10 @@ public final class RecordType {
             }
         }
         throw new IllegalArgumentException("unknown record type: " + text);
+    }
+
+    /** Types that only make sense to DNSSEC-aware clients, and are stripped for everyone else. */
+    public static boolean isDnssec(int type) {
+        return type == RRSIG || type == NSEC || type == NSEC3;
     }
 }
