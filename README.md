@@ -1,9 +1,22 @@
 # AxionDNS
 
+[![CI](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml)
+![Java 21](https://img.shields.io/badge/Java-21-orange)
+![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
+
 A DNS server written from scratch in Java 21, with no dependencies. It can answer authoritatively
 from zone files, and it resolves everything else iteratively: it starts at the root servers and
 follows referrals down the tree, the way Unbound or BIND do, rather than forwarding to Google or
 Cloudflare.
+
+**Quick start** (needs JDK 21):
+
+```bash
+git clone https://github.com/HuNTer8272/axion-dns.git && cd axion-dns
+./mvnw verify                                        # build + 61 tests (mvnw.cmd on Windows)
+java -jar target/axion.jar --zone zones/example.test.zone
+java -jar target/axion.jar query github.com @127.0.0.1 -p 1053    # in another terminal
+```
 
 ```
 $ java -jar target/axion.jar query www.wikipedia.org AAAA @127.0.0.1 -p 1053
