@@ -1,5 +1,5 @@
-; Sample zone for jdns. ".test" is reserved for testing (RFC 6761), so these names never clash
-; with real ones. Load it with:  java -jar target/jdns.jar --zone zones/example.test.zone
+; Sample zone for AxionDNS. ".test" is reserved for testing (RFC 6761), so these names never clash
+; with real ones. Load it with:  java -jar target/axion.jar --zone zones/example.test.zone
 
 $ORIGIN example.test.
 $TTL 1h

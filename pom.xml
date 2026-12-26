@@ -4,12 +4,12 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
-    <groupId>dev.jdns</groupId>
-    <artifactId>jdns</artifactId>
+    <groupId>dev.axiondns</groupId>
+    <artifactId>axiondns</artifactId>
     <version>1.0.0</version>
     <packaging>jar</packaging>
 
-    <name>jdns</name>
+    <name>AxionDNS</name>
     <description>An authoritative and recursive DNS server written from scratch in Java 21</description>
 
     <properties>
@@ -28,7 +28,7 @@
     </dependencies>
 
     <build>
-        <finalName>jdns</finalName>
+        <finalName>axion</finalName>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -52,7 +52,7 @@
                 <configuration>
                     <archive>
                         <manifest>
-                            <mainClass>jdns.Main</mainClass>
+                            <mainClass>axion.Main</mainClass>
                         </manifest>
                     </archive>
                 </configuration>

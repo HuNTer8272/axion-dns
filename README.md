@@ -1,4 +1,4 @@
-# jdns
+# AxionDNS
 
 A DNS server written from scratch in Java 21, with no dependencies. It can answer authoritatively
 from zone files, and it resolves everything else iteratively: it starts at the root servers and
@@ -6,7 +6,7 @@ follows referrals down the tree, the way Unbound or BIND do, rather than forward
 Cloudflare.
 
 ```
-$ java -jar target/jdns.jar query www.wikipedia.org AAAA @127.0.0.1 -p 1053
+$ java -jar target/axion.jar query www.wikipedia.org AAAA @127.0.0.1 -p 1053
 ;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 5802
 ;; flags: qr rd ra; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1
 
@@ -67,10 +67,10 @@ dyna.wikimedia.org.	180	IN	AAAA	2001:df2:e500:ed1a:0:0:0:1
 
 | Package | What's in it |
 | --- | --- |
-| `jdns.protocol` | `Message`, `Header`, `Question`, `ResourceRecord`, the sealed `RData` hierarchy, and the codec |
-| `jdns.zone` | Zone file parser and the authoritative lookup algorithm |
-| `jdns.resolver` | Iterative and forwarding resolvers, the cache, and the `Transport` interface |
-| `jdns.server` | Sockets, query handling, rate limiting, and stats |
+| `axion.protocol` | `Message`, `Header`, `Question`, `ResourceRecord`, the sealed `RData` hierarchy, and the codec |
+| `axion.zone` | Zone file parser and the authoritative lookup algorithm |
+| `axion.resolver` | Iterative and forwarding resolvers, the cache, and the `Transport` interface |
+| `axion.server` | Sockets, query handling, rate limiting, and stats |
 
 Java 21 features used: records, sealed interfaces with exhaustive pattern-matching `switch`
 (the codec can't forget a record type), virtual threads, and text blocks.
@@ -81,11 +81,11 @@ You need JDK 21. The Maven wrapper downloads Maven itself, so you don't have to 
 
 ```bash
 ./mvnw verify                                       # build and run the tests (mvnw.cmd on Windows)
-java -jar target/jdns.jar --zone zones/example.test.zone
+java -jar target/axion.jar --zone zones/example.test.zone
 ```
 
 ```
-jdns listening on 127.0.0.1:1053 (UDP and TCP)
+AxionDNS listening on 127.0.0.1:1053 (UDP and TCP)
   zone example.test. (19 records)
   recursion: iterative, starting at the root servers (private networks only)
 ```
@@ -93,8 +93,8 @@ jdns listening on 127.0.0.1:1053 (UDP and TCP)
 Query it with the built-in client, or with `dig`:
 
 ```bash
-java -jar target/jdns.jar query blog.example.test @127.0.0.1 -p 1053     # from the zone
-java -jar target/jdns.jar query github.com MX @127.0.0.1 -p 1053         # resolved from the root
+java -jar target/axion.jar query blog.example.test @127.0.0.1 -p 1053     # from the zone
+java -jar target/axion.jar query github.com MX @127.0.0.1 -p 1053         # resolved from the root
 dig @127.0.0.1 -p 1053 example.test MX
 ```
 
