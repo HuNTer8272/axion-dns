@@ -59,23 +59,81 @@ dyna.wikimedia.org.	180	IN	AAAA	2001:df2:e500:ed1a:0:0:0:1
 
 ## Architecture
 
+### How a query flows through the server
+
+```mermaid
+flowchart LR
+    client(["DNS client<br/>dig · browser · OS"])
+
+    subgraph server["axion.server"]
+        direction TB
+        listen["<b>DnsServer</b><br/>UDP + TCP, one port<br/>virtual thread per query"]
+        limit["<b>RateLimiter</b><br/>token bucket per IP"]
+        handler{"<b>QueryHandler</b><br/>parse · validate<br/>EDNS · truncate"}
+        listen --> limit --> handler
+    end
+
+    subgraph zone["axion.zone"]
+        direction TB
+        parser["<b>ZoneParser</b><br/>RFC 1035 zone files"]
+        zonedb[("<b>Zone</b><br/>authoritative data")]
+        parser -. "loads at startup" .-> zonedb
+    end
+
+    subgraph resolver["axion.resolver"]
+        direction TB
+        recursive["<b>RecursiveResolver</b><br/>iterative from the root<br/><i>or ForwardingResolver</i>"]
+        cache[("<b>DnsCache</b><br/>LRU · TTL countdown<br/>negative caching")]
+        transport["<b>NetworkTransport</b><br/>random ID + port<br/>TCP on truncation"]
+        recursive <--> cache
+        recursive --> transport
+    end
+
+    internet(["Internet DNS<br/>root → TLD → domain"])
+
+    client <== "query / response" ==> listen
+    handler -- "name in a local zone<br/>→ answer with AA" --> zonedb
+    handler -- "other names, private client<br/>→ answer with RA" --> recursive
+    transport <== "UDP / TCP" ==> internet
+
+    classDef core fill:#1f6feb,stroke:#0b3d91,color:#fff
+    classDef store fill:#2da44e,stroke:#116329,color:#fff
+    classDef ext fill:#57606a,stroke:#32383f,color:#fff
+    classDef gate fill:#bf8700,stroke:#7d4e00,color:#fff
+    class listen,recursive,transport,parser core
+    class zonedb,cache store
+    class client,internet ext
+    class limit,handler gate
 ```
-            UDP / TCP sockets
-                    │
-             ┌──────▼──────┐   one virtual thread per query
-             │  DnsServer  │── rate limiter, TCP framing
-             └──────┬──────┘
-             ┌──────▼──────┐
-             │QueryHandler │── parse, validate, EDNS, truncate, log
-             └──┬───────┬──┘
-     in a zone? │       │ otherwise, if the client may recurse
-         ┌──────▼─┐   ┌─▼──────────────────┐     ┌──────────┐
-         │  Zone  │   │ RecursiveResolver  │◄───►│ DnsCache │
-         └────────┘   │ (or Forwarding)    │     └──────────┘
-                      └─────────┬──────────┘
-                      ┌─────────▼──────────┐
-                      │  NetworkTransport  │── UDP, TCP fallback
-                      └────────────────────┘
+
+### How a name is resolved from the root
+
+A lookup for `www.example.com` with an empty cache. Each referral is checked before the resolver
+follows it, and every step is cached, so the next lookup under `.com` skips the root.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as AxionDNS
+    participant K as DnsCache
+    participant R as Root server
+    participant T as .com server
+    participant E as example.com server
+
+    C->>A: www.example.com A?
+    A->>K: cached?
+    K-->>A: miss
+    A->>R: www.example.com A? (random ID + port)
+    R-->>A: referral: com. NS + glue
+    Note over A: closer to the name? glue in bailiwick?<br/>then cache the NS set and glue
+    A->>T: www.example.com A?
+    T-->>A: referral: example.com. NS + glue
+    A->>E: www.example.com A?
+    E-->>A: answer: 192.0.2.1 (AA)
+    A->>K: store, TTL 300
+    A-->>C: answer (RA)
+    Note over C,A: Next time: served from the cache in under 1 ms
 ```
 
 | Package | What's in it |
