@@ -1,0 +1,35 @@
+; Sample zone for jdns. ".test" is reserved for testing (RFC 6761), so these names never clash
+; with real ones. Load it with:  java -jar target/jdns.jar --zone zones/example.test.zone
+
+$ORIGIN example.test.
+$TTL 1h
+
+@           IN  SOA   ns1 hostmaster (
+                      2026122701  ; serial
+                      2h          ; refresh
+                      15m         ; retry
+                      2w          ; expire
+                      5m )        ; negative-caching TTL
+
+            IN  NS    ns1
+            IN  NS    ns2
+            IN  MX    10 mail
+            IN  MX    20 mail-backup
+            IN  TXT   "v=spf1 mx -all"
+
+ns1         IN  A     192.0.2.1
+ns2         IN  A     192.0.2.2
+mail        IN  A     192.0.2.25
+mail-backup IN  A     192.0.2.26
+
+@           IN  A     192.0.2.80
+www    300  IN  A     192.0.2.80
+            IN  AAAA  2001:db8::80
+blog        IN  CNAME www
+api         IN  A     192.0.2.81
+            IN  A     192.0.2.82            ; two addresses: round-robin
+docs        IN  CNAME example.com.          ; points outside the zone
+
+; A delegated child zone, with glue for its nameserver.
+lab         IN  NS    ns.lab
+ns.lab      IN  A     192.0.2.53
