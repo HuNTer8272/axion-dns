@@ -12,7 +12,7 @@ Cloudflare. It validates DNSSEC all the way from the root trust anchor, and spea
 DNS over TLS and DNS over HTTPS.
 
 **~30,000 queries/s** on a laptop, with sub-millisecond p99 latency at moderate load, and
-**2.25 million fuzzed inputs** across four targets with no crashes left (see
+**over 10 million fuzzed inputs** across four targets with no crashes left (see
 [Performance](#performance) and [Fuzzing](#fuzzing)).
 
 **Quick start** (needs JDK 21):
@@ -317,12 +317,15 @@ operating system's UDP path, not AxionDNS code.
 Everything that parses untrusted bytes is fuzzed with [Jazzer](https://github.com/CodeIntelligenceTesting/jazzer),
 a coverage-guided fuzzer for the JVM (libFuzzer for Java):
 
-| Target | What it checks | Inputs run |
+| Target | What it checks | Inputs (first CI run) |
 | --- | --- | ---: |
-| [`MessageFuzzTest`](src/test/java/axion/protocol/MessageFuzzTest.java) | The wire decoder throws only `MessageFormatException`, never hangs, and every message it accepts encodes and parses back to the same message | 322,000 |
-| [`QueryHandlerFuzzTest`](src/test/java/axion/server/QueryHandlerFuzzTest.java) | Any packet, through the whole query path (wildcards, CNAME loops, referrals, EDNS, truncation, AXFR): never throws, every reply is valid DNS with the right ID, and UDP replies fit the client's limit | 336,000 |
-| [`ZoneParserFuzzTest`](src/test/java/axion/zone/ZoneParserFuzzTest.java) | Bad zone files fail with a line-numbered `ZoneParseException`; zones that load always answer lookups | 464,000 |
-| [`DenialFuzzTest`](src/test/java/axion/dnssec/DenialFuzzTest.java) | NSEC and NSEC3 proofs built from hostile records (any hash, salt, iteration count or type bitmap) never throw or hang | 1,130,000 |
+| [`MessageFuzzTest`](src/test/java/axion/protocol/MessageFuzzTest.java) | The wire decoder throws only `MessageFormatException`, never hangs, and every message it accepts encodes and parses back to the same message | 2,257,000 |
+| [`QueryHandlerFuzzTest`](src/test/java/axion/server/QueryHandlerFuzzTest.java) | Any packet, through the whole query path (wildcards, CNAME loops, referrals, EDNS, truncation, AXFR): never throws, every reply is valid DNS with the right ID, and UDP replies fit the client's limit | 1,674,000 |
+| [`ZoneParserFuzzTest`](src/test/java/axion/zone/ZoneParserFuzzTest.java) | Bad zone files fail with a line-numbered `ZoneParseException`; zones that load always answer lookups | 1,012,000 |
+| [`DenialFuzzTest`](src/test/java/axion/dnssec/DenialFuzzTest.java) | NSEC and NSEC3 proofs built from hostile records (any hash, salt, iteration count or type bitmap) never throw or hang | 3,428,000 |
+
+That's 8.4 million inputs in two minutes per target on a GitHub runner, plus 2.25 million in
+local runs. Each scheduled run adds more.
 
 **Findings:**
 
