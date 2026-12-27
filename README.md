@@ -3,6 +3,8 @@
 [![CI](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)
 [![Fuzz](https://github.com/HuNTer8272/axion-dns/actions/workflows/fuzz.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/fuzz.yml)
+[![Release](https://img.shields.io/github/v/release/HuNTer8272/axion-dns)](https://github.com/HuNTer8272/axion-dns/releases/latest)
+[![Docker image](https://img.shields.io/badge/docker-ghcr.io%2Fhunter8272%2Faxion--dns-blue)](https://github.com/HuNTer8272/axion-dns/pkgs/container/axion-dns)
 ![Runtime dependencies: none](https://img.shields.io/badge/runtime%20dependencies-none-brightgreen)
 
 A DNS server written from scratch in Java 21, with no runtime dependencies. It can answer authoritatively
@@ -15,11 +17,26 @@ DNS over TLS and DNS over HTTPS.
 **over 10 million fuzzed inputs** across four targets with no crashes left (see
 [Performance](#performance) and [Fuzzing](#fuzzing)).
 
-**Quick start** (needs JDK 21):
+It comes with a live dashboard and Prometheus metrics, reloads zone files without a restart, and
+ships as a Docker image, a jar, and native binaries that start in milliseconds.
+
+![AxionDNS dashboard](docs/dashboard.png)
+
+**Quick start.** With Docker:
+
+```bash
+docker run -d --name axion -p 1053:1053/udp -p 1053:1053/tcp -p 8053:8053 ghcr.io/hunter8272/axion-dns
+dig @127.0.0.1 -p 1053 www.example.test       # from the sample zone
+dig @127.0.0.1 -p 1053 cloudflare.com +dnssec # resolved from the root and validated: flags include "ad"
+open http://127.0.0.1:8053                    # the dashboard
+```
+
+Or download a native binary or the jar from [Releases](https://github.com/HuNTer8272/axion-dns/releases),
+or build from source with JDK 21:
 
 ```bash
 git clone https://github.com/HuNTer8272/axion-dns.git && cd axion-dns
-./mvnw verify                                        # build + 111 tests (mvnw.cmd on Windows)
+./mvnw verify                                        # build + 128 tests (mvnw.cmd on Windows)
 java -jar target/axion.jar --zone zones/example.test.zone
 java -jar target/axion.jar query github.com @127.0.0.1 -p 1053    # in another terminal
 ```
@@ -73,6 +90,13 @@ $ java -jar target/axion.jar query dnssec-failed.org A -p 1053
 - **UDP and TCP** on the same port. UDP answers that don't fit are truncated with TC set, so the
   client retries over TCP (RFC 7766). EDNS(0) lets clients accept UDP answers larger than 512 bytes.
 - **One virtual thread per query** (Java 21), so a slow recursive lookup never blocks other clients.
+- **Dashboard and Prometheus metrics.** A built-in page shows queries per second, p50/p99 latency,
+  cache hit rate, DNSSEC outcomes, response codes, the most-asked names and a live query log.
+  `/metrics` exports the same counters and a latency histogram for Prometheus and Grafana.
+- **Zone hot reload.** Edit a zone file and the change is live within seconds, with no restart and
+  no dropped queries. A file that doesn't parse is rejected and the old zone keeps serving.
+- **Docker image and native binaries.** A multi-arch image (amd64, arm64) runs as a non-root user
+  with a health check. GraalVM native binaries for Linux, macOS and Windows need no Java.
 
 ### Security
 
@@ -87,6 +111,7 @@ $ java -jar target/axion.jar query dnssec-failed.org A -p 1053
 | Open-resolver abuse | Recursion is only offered to loopback and private-network clients unless `--open-recursion` is given. |
 | Reflection / amplification | Per-client token-bucket rate limiting on UDP. The server never replies to a packet that is itself a response. |
 | Malformed packets | Strict, bounds-checked parsing; garbage gets FORMERR or is dropped. Nothing crashes the server. |
+| Attacks on the dashboard | It listens on loopback by default. A strict Content-Security-Policy, and query names (which anyone can send) are only ever inserted as text, never as HTML. Reload only accepts a same-origin POST from loopback. The Host header is checked, which blocks DNS rebinding. |
 
 ## Architecture
 
@@ -209,6 +234,45 @@ java -jar target/axion.jar query example.test AXFR @127.0.0.1 -p 1053     # whol
 dig @127.0.0.1 -p 1053 example.test MX
 ```
 
+### Docker
+
+```bash
+docker run -d --name axion -p 53:1053/udp -p 53:1053/tcp -p 8053:8053 ghcr.io/hunter8272/axion-dns
+```
+
+The container listens on 1053 so it can run as a non-root user. The `-p 53:1053` mapping makes it a
+normal DNS server on port 53 of the host. To serve your own zones, mount them and pass the arguments
+yourself (everything after the image name replaces the default command):
+
+```bash
+docker run -d -p 53:1053/udp -p 53:1053/tcp -p 8053:8053 -v "$PWD/zones:/zones:ro" \
+  ghcr.io/hunter8272/axion-dns serve --bind 0.0.0.0 --port 1053 --http-bind 0.0.0.0 \
+  --zone /zones/example.test.zone
+```
+
+Edits to mounted zone files are picked up while the container runs. `docker ps` shows the health
+check, which polls `/healthz`. To build the image yourself: `docker build -t axion-dns .`
+
+### Native binary
+
+Every [release](https://github.com/HuNTer8272/axion-dns/releases) has GraalVM native binaries for
+`linux-x64`, `linux-arm64`, `macos-arm64` and `windows-x64`, built and smoke-tested in CI. They
+contain everything they need, start in a few milliseconds instead of a JVM's few hundred, and use
+much less memory. To build one yourself you need GraalVM 21:
+
+```bash
+./mvnw -Pnative -DskipTests package
+./target/axion --zone zones/example.test.zone
+```
+
+### Releases
+
+Pushing a tag such as `v1.1.0` runs the [release workflow](.github/workflows/release.yml). It
+checks the tag against the version in `pom.xml`, runs the tests, and builds the jar and the four
+native binaries. It then pushes a multi-arch image to `ghcr.io/hunter8272/axion-dns` (tagged
+`1.1.0`, `1.1` and `latest`), and publishes a GitHub release with every file and a `SHA256SUMS`.
+`axion --version` prints the version a binary was built from.
+
 ### Encrypted DNS
 
 DoT and DoH need a certificate. For local testing, make a self-signed one with the JDK's `keytool`:
@@ -261,6 +325,10 @@ Windows `nslookup` can't use a non-standard port, so run on port 53 (`--port 53`
 --rate-limit QPS      UDP queries per second per client, 0 for none (default 50)
 --cache-size N        maximum cached RRsets (default 10000)
 --quiet               do not log each query
+--http-port PORT      dashboard, /metrics and /healthz (default 8053)
+--http-bind ADDRESS   address for them (default 127.0.0.1; the query log shows client IPs)
+--no-http             no dashboard or metrics endpoint
+--reload-interval SEC check zone files for changes this often, 0 to never (default 2)
 ```
 
 Load generator (`axion bench [NAME[/TYPE] ...] [@SERVER]`): `--names FILE`, `-c` clients,
@@ -269,6 +337,50 @@ Load generator (`axion bench [NAME[/TYPE] ...] [@SERVER]`): `--names FILE`, `-c`
 Query client (`axion query NAME [TYPE] [@SERVER]`): `-p PORT`, `--tcp`, `--tls`, `--https URL`,
 `--ca FILE`, `--dnssec` (set DO), `--cd` (checking disabled), `--norec`. Type `AXFR` does a zone
 transfer.
+
+## Monitoring
+
+The server starts an HTTP endpoint on `127.0.0.1:8053` (`--http-port`, `--http-bind`, `--no-http`):
+
+| Path | What |
+| --- | --- |
+| `/` | The dashboard. It shows queries per second and p50/p99 response time for the last two minutes, cache hit rate, DNSSEC secure/insecure/bogus counts, response codes, upstream failures, the top names, the loaded zones with a reload button, and a live log of recent queries. Works in light and dark mode, and every chart has a table view. |
+| `/metrics` | Prometheus text format. |
+| `/api/stats` | The dashboard's data as JSON. |
+| `/healthz` | `ok`, for load balancers and the Docker health check. |
+| `POST /api/reload` | Reload the zone files now (loopback only). |
+
+Some of the metrics:
+
+```
+axion_queries_total{protocol="udp|tcp|tls|https"}
+axion_responses_total{rcode="NOERROR|NXDOMAIN|SERVFAIL|..."}
+axion_query_duration_seconds_bucket{le="0.0005"}             # histogram: 100 µs to 5 s
+axion_cache_hits_total  axion_cache_misses_total  axion_cache_entries
+axion_dnssec_validations_total{result="secure|insecure|bogus"}
+axion_upstream_queries_total  axion_upstream_failures_total  axion_coalesced_queries_total
+axion_zone_serial{zone="example.test."}  axion_zone_reloads_total  axion_zone_reload_failures_total
+```
+
+For example, the p99 response time in PromQL:
+`histogram_quantile(0.99, rate(axion_query_duration_seconds_bucket[5m]))`.
+
+Counting costs very little: counters are `LongAdder`s, and the query log is a lock-free ring
+buffer that formats entries only when someone opens the dashboard. Throughput with the dashboard
+on is the same as with `--no-http`, within the benchmark's noise.
+
+### Zone hot reload
+
+The server checks its zone files every 2 seconds (`--reload-interval`). When one changes, it parses
+**all** of them and swaps them in at once. A query sees either the old set or the new one, never
+half of each. If any file fails to parse, nothing changes: the old zones keep serving, and the
+error is logged and shown on the dashboard. The log shows serial changes, and warns when the
+content changed but the SOA serial did not go up, because secondaries would then miss the update.
+
+```
+11:58:59.917 INFO    zone example.test. reloaded (serial 2026122701 -> 2026122702, 19 records)
+11:59:44.904 WARNING zone reload failed, still serving the previous zones. zones/example.test.zone:26: unknown record type: AAA
+```
 
 ## Performance
 
@@ -348,7 +460,9 @@ and every Monday. It keeps the corpus cached between runs, so coverage builds up
 
 ## Tests
 
-111 JUnit 5 tests, run on Linux, Windows and macOS in CI:
+128 JUnit 5 tests, run on Linux, Windows and macOS in CI. CI also builds the Docker image and a
+native binary, and runs both against live DNS: answers from the zone, a DNSSEC-signed name that
+must come back with AD, and a deliberately broken one that must be SERVFAIL.
 
 - **Codec:** round trips for every record type including the DNSSEC ones, compression sizes
   (and the names that must never be compressed), pointer loops, every truncation length, and bad
@@ -377,3 +491,8 @@ and every Monday. It keeps the corpus cached between runs, so coverage builds up
   they found.
 - **Load generator:** a real run against a local server, and percentile maths on a known
   distribution.
+- **Hot reload:** edits go live, a broken file keeps the old zones, a deleted file is an error,
+  and a manual reload reports the serial change.
+- **Metrics and dashboard:** Prometheus output and histogram percentiles, JSON for hostile query
+  names (`<img onerror=…>` comes out escaped), CSP headers, no `innerHTML` in the page script,
+  and the reload guards: POST only, loopback only, same-origin only, Host header checked.

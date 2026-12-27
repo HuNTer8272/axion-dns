@@ -2,6 +2,7 @@ package axion.dnssec;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Logger;
 
 import axion.protocol.Question;
@@ -20,6 +21,9 @@ public final class ValidatingResolver implements Resolver {
 
     private final RecursiveResolver resolver;
     private final Validator validator;
+    private final LongAdder secure = new LongAdder();
+    private final LongAdder insecure = new LongAdder();
+    private final LongAdder bogus = new LongAdder();
 
     public ValidatingResolver(RecursiveResolver resolver) {
         this(resolver, TrustAnchors.ROOT);
@@ -41,6 +45,19 @@ public final class ValidatingResolver implements Resolver {
         this.validator = new Validator(lookup, rootAnchors, () -> System.currentTimeMillis() / 1000);
     }
 
+    public long secureCount() {
+        return secure.sum();
+    }
+
+    public long insecureCount() {
+        return insecure.sum();
+    }
+
+    /** Answers rejected because their signatures or proofs failed: forged, broken or misconfigured. */
+    public long bogusCount() {
+        return bogus.sum();
+    }
+
     @Override
     public LookupResult resolve(Question question) throws IOException {
         return resolve(question, false);
@@ -52,9 +69,16 @@ public final class ValidatingResolver implements Resolver {
         if (checkingDisabled) return result;
         Validator.Verdict verdict = validator.validate(question, result);
         return switch (verdict.security()) {
-            case SECURE -> result.withAuthenticated(true);
-            case INSECURE -> result;
+            case SECURE -> {
+                secure.increment();
+                yield result.withAuthenticated(true);
+            }
+            case INSECURE -> {
+                insecure.increment();
+                yield result;
+            }
             case BOGUS -> {
+                bogus.increment();
                 LOG.warning("DNSSEC validation failed for " + question + ": " + verdict.reason());
                 yield LookupResult.serverFailure();
             }

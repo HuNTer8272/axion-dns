@@ -47,6 +47,9 @@ import axion.server.DnsServer;
 import axion.server.QueryHandler;
 import axion.server.RateLimiter;
 import axion.server.Stats;
+import axion.server.ZoneReloader;
+import axion.web.AdminServer;
+import axion.web.Metrics;
 import axion.zone.Zone;
 import axion.zone.ZoneParseException;
 import axion.zone.ZoneParser;
@@ -61,12 +64,15 @@ public final class Main {
 
     private static final int DEFAULT_PORT = 1053;
     private static final Duration UPSTREAM_TIMEOUT = Duration.ofSeconds(2);
+    private static final int DEFAULT_HTTP_PORT = 8053;
+    static final String VERSION = loadVersion();
 
     private static final String USAGE = """
             Usage:
               axion [serve] [options]          run the server
               axion query NAME [TYPE] [@SERVER] [options]
               axion bench [NAME[/TYPE] ...] [@SERVER] [options]   load-test a server over UDP
+              axion --version
 
             Server options:
               --bind ADDRESS        address to listen on (default 127.0.0.1)
@@ -88,6 +94,10 @@ public final class Main {
               --rate-limit QPS      UDP queries per second per client, 0 for none (default 50)
               --cache-size N        maximum cached RRsets (default 10000)
               --quiet               do not log each query
+              --http-port PORT      dashboard, /metrics and /healthz (default 8053)
+              --http-bind ADDRESS   address for them (default 127.0.0.1; the query log shows client IPs)
+              --no-http             no dashboard or metrics endpoint
+              --reload-interval SEC check zone files for changes this often, 0 to never (default 2)
 
             Query options:
               -p PORT               server port (default 1053, or 853 with --tls)
@@ -113,10 +123,25 @@ public final class Main {
 
     private Main() {}
 
+    /** The project version, filled into axion/version.properties by Maven at build time. */
+    private static String loadVersion() {
+        try (InputStream in = Main.class.getResourceAsStream("/axion/version.properties")) {
+            if (in == null) return "dev";
+            java.util.Properties p = new java.util.Properties();
+            p.load(in);
+            String v = p.getProperty("version", "dev");
+            return v.startsWith("${") ? "dev" : v;
+        } catch (IOException e) {
+            return "dev";
+        }
+    }
+
     public static void main(String[] args) {
         try {
             List<String> list = Arrays.asList(args);
-            if (!list.isEmpty() && list.getFirst().equals("query")) {
+            if (!list.isEmpty() && (list.getFirst().equals("--version") || list.getFirst().equals("version"))) {
+                System.out.println("AxionDNS " + VERSION);
+            } else if (!list.isEmpty() && list.getFirst().equals("query")) {
                 query(list.subList(1, list.size()));
             } else if (!list.isEmpty() && list.getFirst().equals("bench")) {
                 bench(list.subList(1, list.size()));
@@ -154,6 +179,9 @@ public final class Main {
         String transferAcl = "loopback";
         double rateLimit = 50;
         int cacheSize = 10_000;
+        InetAddress httpBind = InetAddress.getLoopbackAddress();
+        int httpPort = DEFAULT_HTTP_PORT;
+        int reloadSeconds = 2;
 
         for (Iterator<String> it = args.iterator(); it.hasNext(); ) {
             String arg = it.next();
@@ -174,6 +202,10 @@ public final class Main {
                 case "--rate-limit" -> rateLimit = intValue(it, arg, 0, 1_000_000);
                 case "--cache-size" -> cacheSize = intValue(it, arg, 1, 10_000_000);
                 case "--quiet" -> Logger.getLogger("axion.server.QueryHandler").setLevel(Level.WARNING);
+                case "--http-port" -> httpPort = intValue(it, arg, 0, 65_535);
+                case "--http-bind" -> httpBind = InetAddress.getByName(value(it, arg));
+                case "--no-http" -> httpPort = -1;
+                case "--reload-interval" -> reloadSeconds = intValue(it, arg, 0, 86_400);
                 case "-h", "--help" -> {
                     System.out.print(USAGE);
                     return;
@@ -196,6 +228,7 @@ public final class Main {
             default -> Ipv6.available();
         };
         Resolver resolver = null;
+        ValidatingResolver validating = null;
         String mode = "off (authoritative only)";
         if (recursion && !forwarders.isEmpty()) {
             List<Upstream> upstreams = new ArrayList<>();
@@ -204,7 +237,8 @@ public final class Main {
             mode = "forwarding to " + upstreams;
         } else if (recursion) {
             RecursiveResolver recursive = new RecursiveResolver(transport, cache, ipv6);
-            resolver = dnssec ? new ValidatingResolver(recursive) : recursive;
+            if (dnssec) validating = new ValidatingResolver(recursive);
+            resolver = dnssec ? validating : recursive;
             mode = "iterative from the root servers" + (ipv6 ? " over IPv4 and IPv6" : " over IPv4")
                     + (dnssec ? ", DNSSEC validating" : "");
         }
@@ -235,9 +269,34 @@ public final class Main {
         }
         for (Zone z : zones) System.out.printf("  zone %s (%d records)%n", z.origin(), z.recordCount());
         System.out.println("  recursion: " + mode);
-        System.out.printf("  try: java -jar target/axion.jar query cloudflare.com @%s -p %d --dnssec%n", host, server.port());
 
+        ZoneReloader reloader = zoneFiles.isEmpty() ? null : new ZoneReloader(zoneFiles, zones, handler);
+        if (reloader != null && reloadSeconds > 0) {
+            reloader.start(Duration.ofSeconds(reloadSeconds));
+            System.out.printf("  zone files are checked for changes every %ds%n", reloadSeconds);
+        }
+        Metrics metrics = new Metrics(new Metrics.Sources(stats, resolver == null ? null : cache, coalescing, validating,
+                resolver == null ? null : transport, reloader, VERSION, mode));
+        metrics.startSampling();
+        AdminServer admin = null;
+        if (httpPort >= 0) {
+            admin = new AdminServer(metrics, reloader);
+            try {
+                admin.start(httpBind, httpPort);
+                String h = httpBind.getHostAddress().contains(":") ? "[" + httpBind.getHostAddress() + "]" : httpBind.getHostAddress();
+                System.out.printf("  dashboard:  http://%s:%d/   metrics: http://%s:%d/metrics%n", h, admin.port(), h, admin.port());
+            } catch (IOException e) {
+                System.out.printf("  dashboard not started: port %d is not available (%s); use --http-port%n", httpPort, e.getMessage());
+                admin = null;
+            }
+        }
+        System.out.printf("  try: axion query cloudflare.com @%s -p %d --dnssec%n", host, server.port());
+
+        AdminServer adminServer = admin;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            if (adminServer != null) adminServer.close();
+            metrics.close();
+            if (reloader != null) reloader.close();
             server.close();
             System.out.println("\nAxionDNS stopped. " + stats.summary()
                     + String.format(" cache: %d entries, %d hits, %d misses", cache.size(), cache.hits(), cache.misses())

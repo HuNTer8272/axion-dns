@@ -69,11 +69,16 @@ public final class DnsServer implements Closeable {
         if (port != 0) {
             bindBoth(bind, port);
         } else {
-            // Let TCP choose, then claim the same number for UDP; retry if UDP already has it.
+            // Let one protocol choose a free port, then claim the same number for the other.
+            // Alternate which goes first: the TCP and UDP ephemeral ranges fill up differently.
             IOException last = null;
-            for (int attempt = 0; attempt < 20 && tcp == null; attempt++) {
+            for (int attempt = 0; attempt < 40 && tcp == null; attempt++) {
                 try {
-                    bindBoth(bind, 0);
+                    if (attempt % 2 == 0) {
+                        bindBoth(bind, 0);
+                    } else {
+                        bindUdpFirst(bind);
+                    }
                 } catch (IOException e) {
                     last = e;
                 }
@@ -100,6 +105,25 @@ public final class DnsServer implements Closeable {
             t.close();
             throw bindError("UDP", bind, t.getLocalPort(), e);
         }
+        tcp = t;
+    }
+
+    private void bindUdpFirst(InetAddress bind) throws IOException {
+        DatagramSocket u;
+        try {
+            u = new DatagramSocket(new InetSocketAddress(bind, 0));
+        } catch (IOException e) {
+            throw bindError("UDP", bind, 0, e);
+        }
+        ServerSocket t = new ServerSocket();
+        try {
+            t.bind(new InetSocketAddress(bind, u.getLocalPort()));
+        } catch (IOException e) {
+            t.close();
+            u.close();
+            throw bindError("TCP", bind, u.getLocalPort(), e);
+        }
+        udp = u;
         tcp = t;
     }
 

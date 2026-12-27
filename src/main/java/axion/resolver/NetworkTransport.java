@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.LongAdder;
 
 import axion.protocol.Message;
 import axion.protocol.MessageFormatException;
@@ -33,6 +34,9 @@ import axion.protocol.ResourceRecord;
  */
 public final class NetworkTransport implements Transport {
     private final Duration timeout;
+    private final LongAdder sent = new LongAdder();
+    private final LongAdder failed = new LongAdder();
+    private final LongAdder tcpRetries = new LongAdder();
 
     public NetworkTransport(Duration timeout) {
         this.timeout = timeout;
@@ -40,8 +44,31 @@ public final class NetworkTransport implements Transport {
 
     @Override
     public Message exchange(Message query, InetSocketAddress server) throws IOException {
-        Message response = udp(query, server);
-        return response.header().truncated() ? tcp(query, server) : response;
+        sent.increment();
+        try {
+            Message response = udp(query, server);
+            if (!response.header().truncated()) return response;
+            tcpRetries.increment();
+            return tcp(query, server);
+        } catch (IOException e) {
+            failed.increment();
+            throw e;
+        }
+    }
+
+    /** Queries sent upstream through {@link #exchange}. */
+    public long sentCount() {
+        return sent.sum();
+    }
+
+    /** Upstream queries that timed out or failed. */
+    public long failedCount() {
+        return failed.sum();
+    }
+
+    /** Upstream answers that were truncated and asked again over TCP. */
+    public long tcpRetryCount() {
+        return tcpRetries.sum();
     }
 
     public Message udp(Message query, InetSocketAddress server) throws IOException {

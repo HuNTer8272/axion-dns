@@ -1,0 +1,8 @@
+{
+  "resources": {
+    "includes": [
+      { "pattern": "\\Qaxion/version.properties\\E" },
+      { "pattern": "axion/web/.*" }
+    ]
+  }
+}

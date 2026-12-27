@@ -20,3 +20,70 @@ jobs:
       - name: Build and test
         run: ./mvnw -B verify
         shell: bash
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: axion-dns:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run and smoke-test the container
+        run: |
+          command -v dig || { sudo apt-get update -q && sudo apt-get install -yq dnsutils; }
+          docker run -d --name axion -p 1053:1053/udp -p 1053:1053/tcp -p 8053:8053 axion-dns:ci
+          scripts/smoke-test.sh 1053 8053 --dnssec
+          docker exec axion wget -qO- http://127.0.0.1:8053/healthz
+          docker image ls axion-dns:ci --format 'image size: {{.Size}}'
+      - name: Container logs
+        if: always()
+        run: docker logs axion 2>&1 | tail -n 50
+
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: 21
+          distribution: graalvm-community
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache: maven
+      - name: Build jar and native image
+        run: ./mvnw -B -Pnative -DskipTests package
+      - name: Smoke-test the native binary
+        run: |
+          command -v dig || { sudo apt-get update -q && sudo apt-get install -yq dnsutils; }
+          ./target/axion --version
+          ./target/axion serve --zone zones/example.test.zone --quiet > native.log 2>&1 &
+          scripts/smoke-test.sh 1053 8053 --dnssec
+          kill $!
+      - name: Compare startup with the JVM
+        run: |
+          measure() {
+            "$@" serve --zone zones/example.test.zone --port 1153 --http-port 8153 --quiet > /dev/null 2>&1 &
+            local pid=$! start=$(date +%s%N)
+            until curl -fsS http://127.0.0.1:8153/healthz > /dev/null 2>&1; do sleep 0.005; done
+            local ms=$(( ($(date +%s%N) - start) / 1000000 ))
+            local rss=$(ps -o rss= -p $pid)
+            kill $pid; wait $pid 2>/dev/null || true
+            echo "$ms ms|$(( rss / 1024 )) MB"
+          }
+          native=$(measure ./target/axion)
+          jvm=$(measure java -jar target/axion.jar)
+          {
+            echo "### Startup until /healthz answers"
+            echo "| | time | RSS |"
+            echo "|---|---|---|"
+            echo "| native image ($(du -h target/axion | cut -f1)) | ${native} |"
+            echo "| JVM (java -jar) | ${jvm} |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Server log
+        if: always()
+        run: cat native.log || true

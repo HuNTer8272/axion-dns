@@ -1,0 +1,9 @@
+target/
+.git/
+.github/
+.cifuzz-corpus/
+.vscode/
+.idea/
+*.iml
+bench/
+docs/

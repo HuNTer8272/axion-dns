@@ -1,0 +1,141 @@
+name: Release
+
+# Push a tag like v1.2.0 to publish: the jar, native binaries for four platforms,
+# a multi-arch image on ghcr.io, and a GitHub release with checksums.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  jar:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Check the tag matches the pom version
+        id: version
+        run: |
+          pom=$(./mvnw -B -q help:evaluate -Dexpression=project.version -DforceStdout)
+          tag=${GITHUB_REF_NAME#v}
+          [ "$pom" = "$tag" ] || { echo "::error::tag $GITHUB_REF_NAME but pom.xml says $pom"; exit 1; }
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+      - name: Build and test
+        run: ./mvnw -B verify
+      - run: cp target/axion.jar axion-${{ steps.version.outputs.version }}.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jar
+          path: axion-*.jar
+
+  native:
+    needs: jar
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    name: linux-x64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+          - { os: macos-latest,     name: macos-arm64 }
+          - { os: windows-latest,   name: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: 21
+          distribution: graalvm-community
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache: maven
+      - name: Build native image
+        run: ./mvnw -B -Pnative -DskipTests package
+        shell: bash
+      - name: Check it runs
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          ./target/axion$ext --version
+          mkdir dist
+          cp target/axion$ext dist/axion-${{ needs.jar.outputs.version }}-${{ matrix.name }}$ext
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.name }}
+          path: dist/*
+
+  docker:
+    needs: jar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: [jar, native, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * | tee SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.jar.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          cat > notes.md <<NOTES
+          ## Run it
+
+          **Docker** (amd64 and arm64):
+          \`\`\`
+          docker run -d -p 53:1053/udp -p 53:1053/tcp -p 8053:8053 ${image}:${VERSION}
+          \`\`\`
+
+          **Native binary**: no Java needed, starts in milliseconds. Download the one for your platform below, then
+          \`\`\`
+          chmod +x axion-${VERSION}-linux-x64 && ./axion-${VERSION}-linux-x64 --zone example.test.zone
+          \`\`\`
+          On macOS, clear the download quarantine first: \`xattr -d com.apple.quarantine axion-${VERSION}-macos-arm64\`.
+
+          **Jar** (Java 21): \`java -jar axion-${VERSION}.jar\`
+
+          The dashboard is at http://127.0.0.1:8053 and Prometheus metrics at /metrics.
+          Verify downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "AxionDNS $VERSION" --notes-file notes.md --generate-notes

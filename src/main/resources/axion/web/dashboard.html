@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AxionDNS dashboard</title>
+<link rel="stylesheet" href="/dashboard.css">
+<script src="/dashboard.js" defer></script>
+</head>
+<body>
+<div class="viz-root">
+  <header class="top">
+    <div>
+      <h1>AxionDNS</h1>
+      <p class="sub"><span id="version"></span> · <span id="mode"></span></p>
+    </div>
+    <div class="conn" id="conn" role="status"><span class="dot" aria-hidden="true"></span><span id="conn-text">Connecting…</span></div>
+  </header>
+
+  <section class="kpis" aria-label="Key figures">
+    <div class="tile"><div class="k">Queries / s</div><div class="v" id="k-qps">–</div><div class="s" id="k-qps-sub"></div></div>
+    <div class="tile"><div class="k">Queries answered</div><div class="v" id="k-total">–</div><div class="s" id="k-total-sub"></div></div>
+    <div class="tile"><div class="k">Cache hit rate</div><div class="v" id="k-cache">–</div><div class="s" id="k-cache-sub"></div></div>
+    <div class="tile"><div class="k">DNSSEC validated</div><div class="v" id="k-dnssec">–</div><div class="s" id="k-dnssec-sub"></div></div>
+    <div class="tile"><div class="k">Upstream failures</div><div class="v" id="k-up">–</div><div class="s" id="k-up-sub"></div></div>
+    <div class="tile"><div class="k">Uptime</div><div class="v" id="k-uptime">–</div><div class="s" id="k-uptime-sub"></div></div>
+  </section>
+
+  <section class="grid2">
+    <figure class="card">
+      <figcaption><h2>Queries per second</h2><p class="sub">Last 2 minutes, sampled every second</p></figcaption>
+      <div class="chart" id="chart-qps" tabindex="0" role="img" aria-label="Queries per second over the last two minutes"></div>
+      <details><summary>Table view</summary><div class="table-wrap"><table id="tbl-qps"></table></div></details>
+    </figure>
+    <figure class="card">
+      <figcaption><h2>Response time</h2><p class="sub">Milliseconds, log scale, estimated from the latency histogram</p></figcaption>
+      <div class="legend" aria-hidden="true">
+        <span><i class="key s1"></i>p50</span><span><i class="key s2"></i>p99</span>
+      </div>
+      <div class="chart" id="chart-lat" tabindex="0" role="img" aria-label="p50 and p99 response time over the last two minutes"></div>
+      <details><summary>Table view</summary><div class="table-wrap"><table id="tbl-lat"></table></div></details>
+    </figure>
+  </section>
+
+  <section class="grid3">
+    <figure class="card">
+      <figcaption><h2>Response codes</h2><p class="sub">Since start</p></figcaption>
+      <div id="rcodes" class="bars"></div>
+    </figure>
+    <section class="card">
+      <h2>Top names</h2>
+      <p class="sub">Most asked-for since start</p>
+      <div class="table-wrap"><table id="top"><thead><tr><th>Name</th><th class="num">Queries</th></tr></thead><tbody></tbody></table></div>
+    </section>
+    <section class="card">
+      <div class="row-head">
+        <div><h2>Zones</h2><p class="sub" id="reload-info"></p></div>
+        <button type="button" id="reload">Reload zones</button>
+      </div>
+      <p class="note" id="reload-msg" role="status"></p>
+      <div class="table-wrap"><table id="zones"><thead><tr><th>Zone</th><th class="num">Serial</th><th class="num">Records</th></tr></thead><tbody></tbody></table></div>
+    </section>
+  </section>
+
+  <section class="card">
+    <div class="row-head">
+      <div><h2>Live queries</h2><p class="sub">The last 100, newest first</p></div>
+      <button type="button" id="pause" aria-pressed="false">Pause</button>
+    </div>
+    <div class="table-wrap log"><table id="log"><thead><tr>
+      <th>Time</th><th>Client</th><th>Via</th><th>Name</th><th>Type</th><th>Result</th><th class="num">Answers</th><th>Flags</th><th class="num">ms</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+  <div class="tooltip" id="tip" role="tooltip" hidden></div>
+</div>
+</body>
+</html>

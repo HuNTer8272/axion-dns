@@ -39,7 +39,8 @@ public final class QueryHandler {
             || a.isLinkLocalAddress()
             || (a instanceof Inet6Address && (a.getAddress()[0] & 0xFE) == 0xFC); // fc00::/7 unique local
 
-    private final List<Zone> zones;
+    /** Swapped as a whole on reload, so a query always sees one consistent set of zones. */
+    private volatile List<Zone> zones;
     private final Resolver resolver;
     private final Predicate<InetAddress> recursionAllowed;
     private final Predicate<InetAddress> transferAllowed;
@@ -59,12 +60,25 @@ public final class QueryHandler {
      */
     public QueryHandler(List<Zone> zones, Resolver resolver, Predicate<InetAddress> recursionAllowed,
                         Predicate<InetAddress> transferAllowed, Stats stats) {
-        // Most specific zone first, so a child zone wins over its parent.
-        this.zones = zones.stream().sorted(Comparator.comparingInt((Zone z) -> -labelCount(z))).toList();
+        this.zones = ordered(zones);
         this.resolver = resolver;
         this.recursionAllowed = recursionAllowed;
         this.transferAllowed = transferAllowed;
         this.stats = stats;
+    }
+
+    /** Most specific zone first, so a child zone wins over its parent. */
+    private static List<Zone> ordered(List<Zone> zones) {
+        return zones.stream().sorted(Comparator.comparingInt((Zone z) -> -labelCount(z))).toList();
+    }
+
+    /** Replaces the served zones at once; queries in progress finish with the old set. */
+    public void replaceZones(List<Zone> newZones) {
+        this.zones = ordered(newZones);
+    }
+
+    public List<Zone> zones() {
+        return zones;
     }
 
     /** Handles one request off the wire. Returns the encoded response, or null to send nothing. */
@@ -112,7 +126,12 @@ public final class QueryHandler {
             out = truncate(response).encode();
         }
         long elapsed = System.nanoTime() - start;
-        stats.answered(response.rcode(), elapsed);
+        if (q != null) {
+            stats.answered(protocol, client, q.name(), q.type(), response.rcode(), response.answers().size(),
+                    response.header().authoritative(), response.header().authenticData(), elapsed);
+        } else {
+            stats.answered(response.rcode(), elapsed);
+        }
         log(client, protocol, query, response.rcode(), response.answers().size(), "answer", truncated, elapsed);
         return List.of(out);
     }
