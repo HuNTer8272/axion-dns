@@ -18,7 +18,7 @@ DNS over TLS and DNS over HTTPS.
 [Performance](#performance) and [Fuzzing](#fuzzing)).
 
 It comes with a live dashboard and Prometheus metrics, reloads zone files without a restart, and
-ships as a Docker image, a jar, and native binaries that start in milliseconds.
+ships as a Docker image, a jar, and native binaries that start in 9 ms.
 
 ![AxionDNS dashboard](docs/dashboard.png)
 
@@ -257,8 +257,14 @@ check, which polls `/healthz`. To build the image yourself: `docker build -t axi
 
 Every [release](https://github.com/HuNTer8272/axion-dns/releases) has GraalVM native binaries for
 `linux-x64`, `linux-arm64`, `macos-arm64` and `windows-x64`, built and smoke-tested in CI. They
-contain everything they need, start in a few milliseconds instead of a JVM's few hundred, and use
-much less memory. To build one yourself you need GraalVM 21:
+need no Java installed. Measured in CI as the time from launch until `/healthz` answers:
+
+| | Startup | Memory (RSS) | Size |
+| --- | --- | --- | --- |
+| Native binary | **9 ms** | **31 MB** | 37 MB |
+| `java -jar` | 225 ms | 108 MB | jar + JRE |
+
+To build one yourself you need GraalVM 21:
 
 ```bash
 ./mvnw -Pnative -DskipTests package
