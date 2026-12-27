@@ -122,6 +122,10 @@
                             <imageName>axion</imageName>
                             <mainClass>axion.Main</mainClass>
                             <skipNativeTests>true</skipNativeTests>
+                            <!-- No third-party dependencies, so no reachability metadata to fetch. -->
+                            <metadataRepository>
+                                <enabled>false</enabled>
+                            </metadataRepository>
                             <buildArgs>
                                 <buildArg>--no-fallback</buildArg>
                                 <buildArg>-H:+ReportExceptionStackTraces</buildArg>
