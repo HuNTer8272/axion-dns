@@ -38,7 +38,10 @@ public final class Denial {
         this.nsec = records.stream().filter(rr -> rr.type() == RecordType.NSEC).toList();
         this.nsec3 = records.stream()
                 .filter(rr -> rr.data() instanceof RData.NSEC3 n && n.hashAlgorithm() == 1)
-                .filter(rr -> Names.equal(Names.parent(rr.name()), zone))
+                .filter(rr -> {
+                    String parent = Names.parent(rr.name()); // null for ".", which cannot be a hashed owner
+                    return parent != null && Names.equal(parent, zone);
+                })
                 .toList();
         this.zone = zone;
     }

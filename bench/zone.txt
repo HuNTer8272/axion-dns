@@ -1,0 +1,7 @@
+# Authoritative benchmark: names from zones/example.test.zone, including a CNAME, MX and NXDOMAIN.
+www.example.test A
+blog.example.test A
+example.test MX
+example.test NS
+www.example.test AAAA
+nope.example.test A

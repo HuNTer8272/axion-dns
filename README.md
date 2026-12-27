@@ -2,19 +2,24 @@
 
 [![CI](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)
-![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)
+[![Fuzz](https://github.com/HuNTer8272/axion-dns/actions/workflows/fuzz.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/fuzz.yml)
+![Runtime dependencies: none](https://img.shields.io/badge/runtime%20dependencies-none-brightgreen)
 
-A DNS server written from scratch in Java 21, with no dependencies. It can answer authoritatively
+A DNS server written from scratch in Java 21, with no runtime dependencies. It can answer authoritatively
 from zone files, and it resolves everything else iteratively: it starts at the root servers and
 follows referrals down the tree, the way Unbound or BIND do, rather than forwarding to Google or
 Cloudflare. It validates DNSSEC all the way from the root trust anchor, and speaks plain DNS,
 DNS over TLS and DNS over HTTPS.
 
+**~30,000 queries/s** on a laptop, with sub-millisecond p99 latency at moderate load, and
+**2.25 million fuzzed inputs** across four targets with no crashes left (see
+[Performance](#performance) and [Fuzzing](#fuzzing)).
+
 **Quick start** (needs JDK 21):
 
 ```bash
 git clone https://github.com/HuNTer8272/axion-dns.git && cd axion-dns
-./mvnw verify                                        # build + 101 tests (mvnw.cmd on Windows)
+./mvnw verify                                        # build + 111 tests (mvnw.cmd on Windows)
 java -jar target/axion.jar --zone zones/example.test.zone
 java -jar target/axion.jar query github.com @127.0.0.1 -p 1053    # in another terminal
 ```
@@ -258,13 +263,89 @@ Windows `nslookup` can't use a non-standard port, so run on port 53 (`--port 53`
 --quiet               do not log each query
 ```
 
+Load generator (`axion bench [NAME[/TYPE] ...] [@SERVER]`): `--names FILE`, `-c` clients,
+`-d` seconds, `--warmup` seconds, `--timeout` ms, `--norec`.
+
 Query client (`axion query NAME [TYPE] [@SERVER]`): `-p PORT`, `--tcp`, `--tls`, `--https URL`,
 `--ca FILE`, `--dnssec` (set DO), `--cd` (checking disabled), `--norec`. Type `AXFR` does a zone
 transfer.
 
+## Performance
+
+AxionDNS ships its own load generator, `axion bench`, in the spirit of `dnsperf`. Each client
+keeps one UDP query in flight (closed loop), so throughput is set by the server and the
+latencies are what clients actually waited.
+
+```bash
+java -jar target/axion.jar --zone zones/example.test.zone --quiet --rate-limit 0 --cache-size 100000
+java -jar target/axion.jar bench --names bench/zone.txt -c 16 -d 10 --warmup 5      # another terminal
+```
+
+Measured on a laptop (Intel i5-11400H, 6 cores / 12 threads, 16 GB, Windows 11, JDK 21), with
+the load generator on the same machine over loopback. 10 s measured after a 5 s warm-up; no
+queries lost in any run.
+
+| Workload | Clients | Queries/s | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Authoritative, [bench/zone.txt](bench/zone.txt) (A, AAAA, MX, NS, NXDOMAIN) | 1 | 7,300 | 0.12 ms | 0.27 ms | 0.98 ms |
+| | 16 | 29,400 | 0.60 ms | 0.87 ms | 1.5 ms |
+| | 64 | 24,500 | 2.8 ms | 4.9 ms | 17.7 ms |
+| Recursive, from cache, DNSSEC validating, [bench/popular.txt](bench/popular.txt) | 1 | 5,600 | 0.15 ms | 0.67 ms | 2.1 ms |
+| | 16 | 25,400 – 34,800 | 0.49 – 0.64 ms | 0.77 – 1.4 ms | 1.4 – 3.8 ms |
+| | 64 | 24,200 | 2.9 ms | 5.0 ms | 15.9 ms |
+
+Throughput peaks around 16 clients. Past that, the client and server compete for the same
+12 hardware threads, so these figures are a floor for what the server does on its own machine.
+Laptop turbo and thermals move results by about ±20% between runs.
+
+**What profiling changed.** The first cache-hit run managed 21,800 queries/s. A Java Flight
+Recorder profile showed about 85% of CPU in P-256 elliptic-curve math: every cached answer had
+its DNSSEC signatures verified again on every query. A cache of verified signatures fixed that.
+It is keyed on the exact key, signed data and signature bytes, so it can only repeat a
+verification that really passed. The validity window is still checked on every query.
+
+| Recursive, cached, 16 clients | Queries/s | p99 |
+| --- | ---: | ---: |
+| Before (re-verify every query) | 21,800 | 2.2 ms |
+| After (verified-signature cache) | 34,800 | 0.77 ms |
+
+After the fix, the server's CPU samples dropped about 4× at the same load. What's left is the
+operating system's UDP path, not AxionDNS code.
+
+## Fuzzing
+
+Everything that parses untrusted bytes is fuzzed with [Jazzer](https://github.com/CodeIntelligenceTesting/jazzer),
+a coverage-guided fuzzer for the JVM (libFuzzer for Java):
+
+| Target | What it checks | Inputs run |
+| --- | --- | ---: |
+| [`MessageFuzzTest`](src/test/java/axion/protocol/MessageFuzzTest.java) | The wire decoder throws only `MessageFormatException`, never hangs, and every message it accepts encodes and parses back to the same message | 322,000 |
+| [`QueryHandlerFuzzTest`](src/test/java/axion/server/QueryHandlerFuzzTest.java) | Any packet, through the whole query path (wildcards, CNAME loops, referrals, EDNS, truncation, AXFR): never throws, every reply is valid DNS with the right ID, and UDP replies fit the client's limit | 336,000 |
+| [`ZoneParserFuzzTest`](src/test/java/axion/zone/ZoneParserFuzzTest.java) | Bad zone files fail with a line-numbered `ZoneParseException`; zones that load always answer lookups | 464,000 |
+| [`DenialFuzzTest`](src/test/java/axion/dnssec/DenialFuzzTest.java) | NSEC and NSEC3 proofs built from hostile records (any hash, salt, iteration count or type bitmap) never throw or hang | 1,130,000 |
+
+**Findings:**
+
+- **Crash, fixed.** An NSEC3 record owned by the root name made the denial-proof code throw a
+  `NullPointerException`, since `.` has no parent. That record is now ignored. Its input is kept in
+  [`src/test/resources`](src/test/resources/axion/dnssec/DenialFuzzTestInputs/proofsNeverCrash),
+  so every `mvn test` replays it.
+- **Expected behaviour, documented.** Names written after the first can come back in different
+  letter case after a round trip. Compression matches suffixes case-insensitively, as BIND and
+  dnspython do. Names are case-insensitive (RFC 4343), and the question always keeps its case.
+
+`mvn test` replays the saved inputs as ordinary tests. To fuzz for real:
+
+```bash
+JAZZER_FUZZ=1 ./mvnw test -Dtest=MessageFuzzTest     # 2 minutes per target
+```
+
+The [Fuzz workflow](.github/workflows/fuzz.yml) fuzzes all four targets on every push to main
+and every Monday. It keeps the corpus cached between runs, so coverage builds up over time.
+
 ## Tests
 
-101 JUnit 5 tests, run on Linux, Windows and macOS in CI:
+111 JUnit 5 tests, run on Linux, Windows and macOS in CI:
 
 - **Codec:** round trips for every record type including the DNSSEC ones, compression sizes
   (and the names that must never be compressed), pointer loops, every truncation length, and bad
@@ -289,3 +370,7 @@ transfer.
   certificate made by `keytool`, including GET with `Cache-Control`, bad requests, and refusing
   an untrusted certificate.
 - **IPv6:** AAAA glue is used when IPv6 is on and ignored when it is off.
+- **Fuzz regressions:** the four Jazzer targets replay their saved inputs, including the crash
+  they found.
+- **Load generator:** a real run against a local server, and percentile maths on a known
+  distribution.

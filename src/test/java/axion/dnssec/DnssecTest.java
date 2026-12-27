@@ -239,6 +239,43 @@ class DnssecTest {
     }
 
     @Test
+    void dsQueryForTheRootDoesNotCrash() throws IOException {
+        // The root has no parent to hold its DS. Found by fuzzing a related code path.
+        LookupResult r = resolve(".", RecordType.DS);
+        assertEquals(Rcode.NOERROR, r.rcode());
+        assertTrue(r.answers().isEmpty());
+    }
+
+    @Test
+    void nsec3OwnedByTheRootIsIgnored() {
+        // Fuzzer finding: an NSEC3 record owned by "." made the proof code throw.
+        ResourceRecord odd = ResourceRecord.of(".", 300,
+                new RData.NSEC3(1, 0, 0, new byte[0], new byte[20], java.util.Set.of(RecordType.A)));
+        Denial denial = new Denial(List.of(odd), ".");
+        assertEquals(Denial.Outcome.FAILED, denial.nameError("www.example.test."));
+    }
+
+    @Test
+    void verifiedSignaturesAreRememberedButForgeriesNeverAre() throws GeneralSecurityException {
+        TestSigner signer = new TestSigner("example.test.", Crypto.ECDSAP256SHA256);
+        List<ResourceRecord> rrset = List.of(ResourceRecord.of("www.example.test.", 300, RData.A.parse("192.0.2.80")));
+        RData.RRSIG sig = (RData.RRSIG) signer.signature(rrset).data();
+        VerificationCache cache = new VerificationCache(100);
+
+        assertTrue(cache.verify(signer.key, sig, rrset));
+        assertEquals(0, cache.hits());
+        assertTrue(cache.verify(signer.key, sig, rrset));
+        assertEquals(1, cache.hits());
+
+        List<ResourceRecord> forged = List.of(ResourceRecord.of("www.example.test.", 300, RData.A.parse("203.0.113.66")));
+        assertFalse(cache.verify(signer.key, sig, forged));
+        assertFalse(cache.verify(signer.key, sig, forged));
+        TestSigner other = new TestSigner("example.test.", Crypto.ECDSAP256SHA256);
+        assertFalse(cache.verify(other.key, sig, rrset), "a cached success is tied to the key that produced it");
+        assertEquals(1, cache.hits());
+    }
+
+    @Test
     void nsec3HashMatchesRfc5155AppendixA() {
         byte[] salt = HexFormat.of().parseHex("aabbccdd");
         assertEquals("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom", RData.Base32Hex.encode(Denial.nsec3Hash("example.", salt, 12)));

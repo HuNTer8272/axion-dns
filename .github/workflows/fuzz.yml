@@ -1,0 +1,48 @@
+name: Fuzz
+
+# Coverage-guided fuzzing with Jazzer. Each target runs for its maxDuration (2 minutes).
+# The corpus is cached between runs, so every run starts where the last one stopped.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'   # every Monday
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - axion.protocol.MessageFuzzTest
+          - axion.server.QueryHandlerFuzzTest
+          - axion.zone.ZoneParserFuzzTest
+          - axion.dnssec.DenialFuzzTest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: .cifuzz-corpus
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: corpus-${{ matrix.target }}-
+      - name: Fuzz ${{ matrix.target }}
+        run: ./mvnw -B test -Dtest=${{ matrix.target }} -Dsurefire.failIfNoSpecifiedTests=false
+        env:
+          JAZZER_FUZZ: 1
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-${{ matrix.target }}
+          path: |
+            crash-*
+            timeout-*
+            src/test/resources/**/*Inputs/**

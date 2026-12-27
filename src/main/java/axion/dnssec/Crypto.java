@@ -120,9 +120,18 @@ public final class Crypto {
     /** Checks one signature with one key. Never throws: malformed keys or signatures just fail. */
     public static boolean verify(RData.DNSKEY key, RData.RRSIG sig, List<ResourceRecord> rrset) {
         try {
+            return verify(key, sig, signedData(sig, rrset));
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** As above, with the signed data already built by {@link #signedData}. */
+    public static boolean verify(RData.DNSKEY key, RData.RRSIG sig, byte[] signedData) {
+        try {
             Signature verifier = Signature.getInstance(signatureAlgorithm(sig.algorithm()));
             verifier.initVerify(publicKey(key));
-            verifier.update(signedData(sig, rrset));
+            verifier.update(signedData);
             return verifier.verify(sig.signature());
         } catch (GeneralSecurityException | RuntimeException e) {
             return false;

@@ -4,3 +4,9 @@ target/
 *.iml
 .vscode/
 .DS_Store
+
+# Jazzer fuzzing: generated corpus and crash reproducers
+.cifuzz-corpus/
+crash-*
+timeout-*
+slow-unit-*

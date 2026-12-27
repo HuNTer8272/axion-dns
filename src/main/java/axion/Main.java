@@ -26,8 +26,11 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
+import axion.bench.LoadGenerator;
 import axion.dnssec.ValidatingResolver;
 import axion.protocol.Message;
+import axion.protocol.Names;
+import axion.protocol.Question;
 import axion.protocol.RecordType;
 import axion.protocol.ResourceRecord;
 import axion.resolver.CoalescingResolver;
@@ -63,6 +66,7 @@ public final class Main {
             Usage:
               axion [serve] [options]          run the server
               axion query NAME [TYPE] [@SERVER] [options]
+              axion bench [NAME[/TYPE] ...] [@SERVER] [options]   load-test a server over UDP
 
             Server options:
               --bind ADDRESS        address to listen on (default 127.0.0.1)
@@ -95,6 +99,16 @@ public final class Main {
               --cd                  set CD: ask the server not to validate
               --norec               do not ask for recursion
               Type AXFR transfers a whole zone over TCP.
+
+            Bench options:
+              -p PORT               server port (default 1053)
+              --names FILE          read NAME [TYPE] lines from a file (like dnsperf's data file)
+              -c, --concurrency N   clients, each keeping one query in flight (default 32)
+              -d, --duration SEC    measured run time (default 10)
+              --warmup SEC          unmeasured run time first, to fill caches and JIT (default 2)
+              --timeout MS          count a query as lost after this long (default 1000)
+              --norec               do not ask for recursion
+              Run the server with --quiet --rate-limit 0, or logging and rate limiting are measured too.
             """;
 
     private Main() {}
@@ -104,6 +118,8 @@ public final class Main {
             List<String> list = Arrays.asList(args);
             if (!list.isEmpty() && list.getFirst().equals("query")) {
                 query(list.subList(1, list.size()));
+            } else if (!list.isEmpty() && list.getFirst().equals("bench")) {
+                bench(list.subList(1, list.size()));
             } else if (!list.isEmpty() && list.getFirst().equals("serve")) {
                 serve(list.subList(1, list.size()));
             } else {
@@ -314,6 +330,64 @@ public final class Main {
         System.out.println(response);
         System.out.println(";; Query time: " + millis + " msec");
         System.out.println(";; SERVER: " + via);
+    }
+
+    private static void bench(List<String> args) throws IOException {
+        InetAddress server = InetAddress.getLoopbackAddress();
+        int port = DEFAULT_PORT;
+        int concurrency = 32;
+        int duration = 10;
+        int warmup = 2;
+        int timeoutMillis = 1000;
+        boolean recursionDesired = true;
+        List<Question> questions = new ArrayList<>();
+        for (Iterator<String> it = args.iterator(); it.hasNext(); ) {
+            String arg = it.next();
+            if (arg.startsWith("@")) {
+                server = InetAddress.getByName(arg.substring(1));
+                continue;
+            }
+            switch (arg) {
+                case "-p" -> port = intValue(it, arg, 1, 65_535);
+                case "-c", "--concurrency" -> concurrency = intValue(it, arg, 1, 10_000);
+                case "-d", "--duration" -> duration = intValue(it, arg, 1, 86_400);
+                case "--warmup" -> warmup = intValue(it, arg, 0, 3_600);
+                case "--timeout" -> timeoutMillis = intValue(it, arg, 1, 60_000);
+                case "--norec" -> recursionDesired = false;
+                case "--names" -> {
+                    for (String line : Files.readAllLines(Path.of(value(it, arg)))) {
+                        String[] f = line.strip().split("\\s+");
+                        if (f[0].isEmpty() || f[0].startsWith("#") || f[0].startsWith(";")) continue;
+                        questions.add(question(f[0], f.length > 1 ? f[1] : "A"));
+                    }
+                }
+                default -> {
+                    if (arg.startsWith("-")) throw new UsageException("unknown option " + arg);
+                    int slash = arg.lastIndexOf('/');
+                    questions.add(slash > 0 ? question(arg.substring(0, slash), arg.substring(slash + 1)) : question(arg, "A"));
+                }
+            }
+        }
+        if (questions.isEmpty()) throw new UsageException("bench needs at least one name, or --names FILE");
+
+        LoadGenerator.Config config = new LoadGenerator.Config(new InetSocketAddress(server, port), questions,
+                concurrency, Duration.ofSeconds(warmup), Duration.ofSeconds(duration),
+                Duration.ofMillis(timeoutMillis), recursionDesired);
+        System.out.printf("Benchmarking %s#%d: %d names, %d clients, %ds warm-up + %ds measured%n",
+                server.getHostAddress(), port, questions.size(), concurrency, warmup, duration);
+        try {
+            System.out.print(LoadGenerator.run(config).report());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static Question question(String name, String type) {
+        try {
+            return new Question(Names.absolute(name), RecordType.parse(type));
+        } catch (IllegalArgumentException e) {
+            throw new UsageException(e.getMessage());
+        }
     }
 
     /** TLS for the server side, from a PKCS#12 keystore holding the certificate and its key. */

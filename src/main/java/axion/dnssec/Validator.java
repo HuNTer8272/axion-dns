@@ -63,6 +63,7 @@ public final class Validator {
     private final Lookup lookup;
     private final List<RData.DS> anchors;
     private final LongSupplier epochSeconds;
+    private final VerificationCache verified = new VerificationCache(50_000);
     private final Map<String, ZoneKeys> keyCache = new ConcurrentHashMap<>();
 
     public Validator(Lookup lookup, List<ResourceRecord> rootAnchors, LongSupplier epochSeconds) {
@@ -105,7 +106,7 @@ public final class Validator {
         ResourceRecord first = rrset.getFirst();
         String owner = first.name();
         if (sigs.isEmpty()) {
-            String zone = first.type() == RecordType.DS ? lookup.zoneOf(Names.parent(owner)) : lookup.zoneOf(owner);
+            String zone = first.type() == RecordType.DS ? lookup.zoneOf(parentOrRoot(owner)) : lookup.zoneOf(owner);
             ZoneKeys zk = keysFor(zone, 0);
             if (zk.verdict().security() == Security.SECURE) {
                 return Verdict.bogus("no signature on " + owner + " " + RecordType.toString(first.type())
@@ -145,7 +146,7 @@ public final class Validator {
         String zone;
         if (!soaSigs.isEmpty()) zone = ((RData.RRSIG) soaSigs.getFirst().data()).signer();
         else if (soa != null) zone = soa.name();
-        else zone = type == RecordType.DS ? lookup.zoneOf(Names.parent(name)) : lookup.zoneOf(name);
+        else zone = type == RecordType.DS ? lookup.zoneOf(parentOrRoot(name)) : lookup.zoneOf(name);
 
         ZoneKeys zk = keysFor(zone, 0);
         if (zk.verdict().security() != Security.SECURE) return zk.verdict();
@@ -229,6 +230,12 @@ public final class Validator {
         return secure(keys, keySet, now);
     }
 
+    /** The zone above a name, where its DS lives; the root holds its own (it has no parent). */
+    private static String parentOrRoot(String name) {
+        String parent = Names.parent(name);
+        return parent == null ? Names.ROOT : parent;
+    }
+
     /** The zone that answered a DS query: its signer, its SOA owner, or the closest known zone above. */
     private String parentZone(String zone, List<ResourceRecord> dsSigs, List<ResourceRecord> authority) {
         String candidate = null;
@@ -268,7 +275,7 @@ public final class Validator {
             for (RData.DNSKEY key : keys) {
                 if (key.keyTag() != sig.keyTag() || key.algorithm() != sig.algorithm()) continue;
                 if ((key.flags() & RData.DNSKEY.ZONE) == 0 || key.protocol() != 3) continue;
-                if (Crypto.verify(key, sig, rrset)) return sig;
+                if (verified.verify(key, sig, rrset)) return sig;
             }
         }
         return null;

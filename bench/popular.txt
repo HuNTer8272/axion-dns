@@ -1,0 +1,21 @@
+# Popular names for the cache-hit benchmark: a mix of DNSSEC-signed and unsigned zones.
+google.com A
+youtube.com A
+facebook.com A
+wikipedia.org A
+cloudflare.com A
+github.com A
+amazon.com A
+microsoft.com A
+apple.com A
+isc.org A
+ietf.org A
+mozilla.org A
+netflix.com A
+reddit.com A
+stackoverflow.com A
+example.com A
+debian.org A
+python.org A
+nic.cz A
+internetsociety.org A
