@@ -139,3 +139,6 @@ button[disabled] { opacity: 0.6; cursor: default; }
 /* Reload errors carry file paths: let them wrap instead of widening the card. */
 .row-head > div { min-width: 0; }
 .sub, .note { overflow-wrap: anywhere; }
+
+h1 { display: flex; align-items: center; gap: 10px; }
+h1 .logo { flex: none; border-radius: 7px; }

@@ -1,4 +1,9 @@
-# AxionDNS
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" alt="AxionDNS" height="72">
+  </picture>
+</p>
 
 [![CI](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/HuNTer8272/axion-dns/actions/workflows/ci.yml)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)

@@ -36,7 +36,8 @@ public final class AdminServer implements AutoCloseable {
     private static final Map<String, String> ASSETS = Map.of(
             "/", "dashboard.html",
             "/dashboard.css", "dashboard.css",
-            "/dashboard.js", "dashboard.js");
+            "/dashboard.js", "dashboard.js",
+            "/favicon.svg", "favicon.svg");
 
     private final Metrics metrics;
     private final ZoneReloader reloader;
@@ -137,7 +138,8 @@ public final class AdminServer implements AutoCloseable {
             body = in.readAllBytes();
         }
         String type = name.endsWith(".html") ? "text/html; charset=utf-8"
-                : name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+                : name.endsWith(".css") ? "text/css; charset=utf-8"
+                : name.endsWith(".svg") ? "image/svg+xml" : "text/javascript; charset=utf-8";
         send(ex, 200, type, body);
     }
 
