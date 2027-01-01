@@ -37,5 +37,5 @@ echo "$metrics" | grep -q '^axion_build_info' || fail "/metrics has no build inf
 if [ "$DNSSEC" = "--dnssec" ]; then
   echo "$metrics" | grep -Eq '^axion_dnssec_validations_total\{result="bogus"\} [1-9]' || fail "bogus validation not counted"
 fi
-curl -fsS "http://127.0.0.1:$HTTP_PORT/" | grep -q "AxionDNS" || fail "dashboard page"
+curl -fsS "http://127.0.0.1:$HTTP_PORT/" | grep -q "<title>Axion dashboard</title>" || fail "dashboard page"
 echo "ok: /healthz, /metrics and the dashboard"

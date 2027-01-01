@@ -120,7 +120,7 @@ class AdminServerTest {
             assertEquals("default-src 'self'; frame-ancestors 'none'", r.headers().firstValue("Content-Security-Policy").orElse(""));
             assertEquals("nosniff", r.headers().firstValue("X-Content-Type-Options").orElse(""));
         }
-        assertTrue(get("/").body().contains("<title>AxionDNS dashboard</title>"));
+        assertTrue(get("/").body().contains("<title>Axion dashboard</title>"));
         assertFalse(get("/dashboard.js").body().contains("innerHTML"), "untrusted names only ever go in via textContent");
         assertEquals(404, get("/nope").statusCode());
     }
