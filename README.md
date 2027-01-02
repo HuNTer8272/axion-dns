@@ -22,7 +22,8 @@ DNS over TLS and DNS over HTTPS.
 **over 10 million fuzzed inputs** across four targets with no crashes left (see
 [Performance](#performance) and [Fuzzing](#fuzzing)).
 
-It comes with a live dashboard and Prometheus metrics, reloads zone files without a restart, and
+It comes with a live dashboard and Prometheus metrics, reloads zone files without a restart,
+blocks ads and trackers from Pi-hole-style lists, runs as a primary or secondary with NOTIFY, and
 ships as a Docker image, a jar, and native binaries that start in 9 ms.
 
 ![AxionDNS dashboard](docs/dashboard.png)
@@ -41,7 +42,7 @@ or build from source with JDK 21:
 
 ```bash
 git clone https://github.com/HuNTer8272/axion-dns.git && cd axion-dns
-./mvnw verify                                        # build + 128 tests (mvnw.cmd on Windows)
+./mvnw verify                                        # build + 157 tests (mvnw.cmd on Windows)
 java -jar target/axion.jar --zone zones/example.test.zone
 java -jar target/axion.jar query github.com @127.0.0.1 -p 1053    # in another terminal
 ```
@@ -87,6 +88,15 @@ $ java -jar target/axion.jar query dnssec-failed.org A -p 1053
 - **Zone transfers (AXFR, RFC 5936).** Streams a zone over TCP or TLS between two SOA records,
   in batches of 100 records per message. Only allowed for `--transfer-acl` clients (loopback by
   default), and never over UDP or HTTPS.
+- **Secondary zones and NOTIFY (RFC 1996).** `--secondary example.org@10.0.0.1` keeps a copy of a
+  zone from another server, checked on the SOA refresh timer and fetched again by AXFR when the
+  serial goes up. The primary's NOTIFY starts a check at once, so changes arrive in milliseconds.
+  As a primary, AxionDNS sends NOTIFY to its `--notify` secondaries whenever a zone file's serial
+  goes up. A copy the primary hasn't confirmed for the SOA *expire* time is dropped (SERVFAIL).
+- **Ad and tracker blocking.** `--blocklist` loads Pi-hole-style lists from files or URLs: hosts
+  files, plain domain lists and Adblock `||domain^` rules, including `@@` exceptions. Blocked names
+  answer `0.0.0.0`/`::` or NXDOMAIN, with an Extended DNS Error (RFC 8914) saying why. Trackers
+  hidden behind a CNAME are caught too. Lists reload when the file changes and re-download daily.
 - **In-flight deduplication.** When many clients ask the same uncached question at once, only one
   lookup goes out and they all share its answer. That saves upstream traffic and takes away the
   many identical queries a birthday-style spoofing attack needs.
@@ -110,7 +120,9 @@ $ java -jar target/axion.jar query dnssec-failed.org A -p 1053
 | Cache poisoning (Kaminsky attack) | Random 16-bit query IDs from `SecureRandom`, and a fresh random source port for every query. A reply counts only if it comes from the server asked and echoes the same question (RFC 5452). Identical queries in flight are merged, so there is only ever one to race. |
 | Forged answers | DNSSEC validation: data from a signed zone must carry a valid signature that chains to the root trust anchor, or the client gets SERVFAIL instead. Stripped signatures and missing denial proofs are caught too. |
 | Eavesdropping on queries | DNS over TLS and DNS over HTTPS, both as a server and to upstream resolvers. Certificates are checked against the host name. |
-| Zone enumeration | AXFR only for clients on the transfer ACL (loopback by default). |
+| Zone enumeration | AXFR only for clients on the transfer ACL (loopback by default, or listed IP addresses). |
+| Spoofed NOTIFY or transfer | NOTIFY is accepted only for our secondary zones and only from that zone's primary address; anything else gets REFUSED or NOTAUTH. A NOTIFY only starts a check, so a forged one can't change data. Transfers must start and end with the SOA, stay inside the zone and stay under a million records. There is no TSIG yet, so allow transfers by IP on the primary. |
+| Hostile blocklists | A list can only block names, never redirect them. Downloads are capped at 64 MiB, a failed download keeps the last good copy, lines that aren't domain names are skipped, and local zones are never blocked. |
 | Glue injection | Glue is accepted only for the nameservers the referral names, and only inside the bailiwick of the server that sent it. Answers are accepted only for the exact name asked. |
 | Referral loops / lame servers | A referral must move strictly closer to the target name. CNAME chains, referral counts and nesting depth are all capped. |
 | Open-resolver abuse | Recursion is only offered to loopback and private-network clients unless `--open-recursion` is given. |
@@ -209,7 +221,8 @@ sequenceDiagram
 | `axion.zone` | Zone file parser and the authoritative lookup algorithm, with wildcards and NSEC proofs |
 | `axion.resolver` | Iterative and forwarding resolvers, query coalescing, the cache, and the UDP/TCP, TLS and HTTPS transports |
 | `axion.dnssec` | Signature checks (`Crypto`), NSEC/NSEC3 denial proofs (`Denial`), the chain-of-trust `Validator`, and the root trust anchors |
-| `axion.server` | Sockets (UDP, TCP, TLS, HTTPS), query handling, zone transfers, rate limiting, and stats |
+| `axion.server` | Sockets (UDP, TCP, TLS, HTTPS), query handling, zone transfers, secondary zones and NOTIFY, rate limiting, and stats |
+| `axion.filter` | Blocklist parsing (hosts, domain and Adblock formats) and the filter that loads and refreshes the lists |
 
 Java 21 features used: records, sealed interfaces with exhaustive pattern-matching `switch`
 (the codec can't forget a record type), virtual threads, and text blocks.
@@ -332,7 +345,17 @@ Windows `nslookup` can't use a non-standard port, so run on port 53 (`--port 53`
 --https-port PORT     also serve DNS over HTTPS on this port (usually 443)
 --tls-keystore FILE   PKCS#12 keystore with the certificate for TLS and HTTPS
 --tls-password PASS   its password (or set AXION_TLS_PASSWORD)
---transfer-acl WHO    who may AXFR a zone: loopback, private or any (default loopback)
+--transfer-acl WHO    who may AXFR a zone: loopback, private, any, or IP addresses,
+                      comma-separated (default loopback; --notify targets are added)
+--secondary ZONE@HOST[:PORT]
+                      serve a copy of ZONE from the primary HOST; repeatable
+--notify HOST[:PORT]  send NOTIFY to this secondary when a zone's serial goes up; repeatable
+--blocklist FILE|URL  block the names in this list (recursive answers only); repeatable
+--allowlist FILE|URL  never block the names in this list; repeatable
+--allow NAME          never block NAME or anything under it; repeatable
+--block-mode MODE     null (0.0.0.0 and ::, the default) or nxdomain
+--blocklist-refresh HOURS
+                      download blocklist URLs again this often, 0 to never (default 24)
 --rate-limit QPS      UDP queries per second per client, 0 for none (default 50)
 --cache-size N        maximum cached RRsets (default 10000)
 --quiet               do not log each query
@@ -355,7 +378,7 @@ The server starts an HTTP endpoint on `127.0.0.1:8053` (`--http-port`, `--http-b
 
 | Path | What |
 | --- | --- |
-| `/` | The dashboard. It shows queries per second and p50/p99 response time for the last two minutes, cache hit rate, DNSSEC secure/insecure/bogus counts, response codes, upstream failures, the top names, the loaded zones with a reload button, and a live log of recent queries. Works in light and dark mode, and every chart has a table view. |
+| `/` | The dashboard. It shows queries per second and p50/p99 response time for the last two minutes, cache hit rate, DNSSEC secure/insecure/bogus counts, response codes, upstream failures, blocked queries and the most-blocked names, the top names, the loaded zones (file or secondary) with a reload button, and a live log of recent queries. Works in light and dark mode, and every chart has a table view. |
 | `/metrics` | Prometheus text format. |
 | `/api/stats` | The dashboard's data as JSON. |
 | `/healthz` | `ok`, for load balancers and the Docker health check. |
@@ -370,7 +393,10 @@ axion_query_duration_seconds_bucket{le="0.0005"}             # histogram: 100 µ
 axion_cache_hits_total  axion_cache_misses_total  axion_cache_entries
 axion_dnssec_validations_total{result="secure|insecure|bogus"}
 axion_upstream_queries_total  axion_upstream_failures_total  axion_coalesced_queries_total
-axion_zone_serial{zone="example.test."}  axion_zone_reloads_total  axion_zone_reload_failures_total
+axion_zone_serial{zone="example.test.",source="file|secondary"}  axion_zone_reloads_total
+axion_blocked_queries_total  axion_blocklist_rules{kind="block|allow"}  axion_blocklist_load_failures_total
+axion_secondary_zone_up{zone="example.org."}  axion_zone_transfers_total  axion_zone_transfer_failures_total
+axion_notify_sent_total  axion_notify_acknowledged_total  axion_notify_received_total  axion_notify_refused_total
 ```
 
 For example, the p99 response time in PromQL:
@@ -392,6 +418,76 @@ content changed but the SOA serial did not go up, because secondaries would then
 11:58:59.917 INFO    zone example.test. reloaded (serial 2026122701 -> 2026122702, 19 records)
 11:59:44.904 WARNING zone reload failed, still serving the previous zones. zones/example.test.zone:26: unknown record type: AAA
 ```
+
+### Ad and tracker blocking
+
+Point `--blocklist` at the lists you would give Pi-hole. Files and `http(s)` URLs both work, and
+you can give several:
+
+```bash
+java -jar target/axion.jar --forward 1.1.1.1 \
+  --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
+  --blocklist https://big.oisd.nl/ \
+  --allow login.microsoftonline.com
+```
+
+| Line in a list | Blocks |
+| --- | --- |
+| `0.0.0.0 ads.example.com` (hosts file) | exactly that name |
+| `ads.example.com` (domain list) | exactly that name |
+| `*.ads.example.com` | every name under it, not the name itself |
+| `\|\|ads.example.com^` (Adblock) | the name and everything under it |
+| `@@\|\|good.ads.example.com^` | nothing: an exception that un-blocks the name and everything under it |
+
+Comments (`#`, `!`), headers, Adblock rules that only apply to certain pages (`$third-party` and
+the like) and cosmetic rules (`example.com##.banner`) are skipped, since DNS cannot see pages.
+`--allowlist` and `--allow` always win over the blocklists.
+
+A blocked name answers `0.0.0.0` for A and `::` for AAAA with a 60-second TTL (`--block-mode
+null`, the default, which makes apps fail fast), or NXDOMAIN (`--block-mode nxdomain`). Either
+way, clients that send EDNS get Extended DNS Error 15 "Blocked" (RFC 8914), so `dig` shows why.
+If a name resolves through a CNAME to a blocked name (CNAME cloaking, used to disguise
+trackers as first-party), the answer is blocked too. The dashboard shows how many queries
+were blocked, the most-blocked names, and a `blocked` tag in the live log.
+
+Blocking applies only to names the server resolves for its recursion clients. Local zones are
+never blocked, and clients outside the recursion ACL are refused as before. Local list files are
+checked for changes like zone files; URLs are downloaded again every 24 hours
+(`--blocklist-refresh`). If a download fails, the last good copy stays in use. Lists are held
+in hash sets: a million names take about 80 MB of heap, and a lookup takes well under a
+microsecond.
+
+### Secondary servers
+
+One AxionDNS can keep another's zones in sync. On the primary, list the secondaries to notify:
+
+```bash
+# primary, serving the zone file
+java -jar target/axion.jar --zone zones/example.test.zone --notify 10.0.0.2
+# secondary, serving a copy
+java -jar target/axion.jar --secondary example.test@10.0.0.1
+```
+
+The secondary transfers the zone at startup and then follows the SOA timers (RFC 1034
+§4.3.5). Every *refresh* seconds it asks the primary for the SOA and transfers the zone again if
+the serial went up. Serials compare with RFC 1982 arithmetic, so they can wrap. A failed check is
+retried after *retry* seconds, and if the primary can't be reached for *expire* seconds the copy is
+dropped and the zone answers SERVFAIL rather than serve stale data. When a zone file on the
+primary changes and its serial goes up, the primary sends NOTIFY and the secondary fetches the
+change at once:
+
+```
+# primary
+17:15:26.391 INFO    zone example.test. reloaded (serial 2026122701 -> 2026122702, 19 records)
+# secondary, 24 ms later
+17:15:26.400 INFO    127.0.0.1       udp   NOTIFY example.test. SOA -> NOERROR, 0 answers, 1.3 ms
+17:15:26.415 INFO    secondary zone example.test. transferred from /127.0.0.1:5301: serial 2026122701 -> 2026122702, 19 records
+```
+
+`--notify` targets may transfer from the primary automatically. Other secondaries can be allowed
+with `--transfer-acl 10.0.0.3,10.0.0.4`. A secondary also works with other primaries, such as
+BIND, Knot or NSD, and can itself be transferred from. There is no TSIG: the primary is trusted
+by its IP address, so keep zone transfers on a private network.
 
 ## Performance
 
@@ -471,7 +567,7 @@ and every Monday. It keeps the corpus cached between runs, so coverage builds up
 
 ## Tests
 
-128 JUnit 5 tests, run on Linux, Windows and macOS in CI. CI also builds the Docker image and a
+157 JUnit 5 tests, run on Linux, Windows and macOS in CI. CI also builds the Docker image and a
 native binary, and runs both against live DNS: answers from the zone, a DNSSEC-signed name that
 must come back with AD, and a deliberately broken one that must be SERVFAIL.
 
@@ -504,6 +600,14 @@ must come back with AD, and a deliberately broken one that must be SERVFAIL.
   distribution.
 - **Hot reload:** edits go live, a broken file keeps the old zones, a deleted file is an error,
   and a manual reload reports the serial change.
+- **Blocking:** every list format, exceptions and allowlists, cosmetic rules that must not block
+  a site, both block modes, the Extended DNS Error, CNAME cloaking, local zones never blocked,
+  the recursion ACL still applying, and reloading lists from files and from a local HTTP server
+  (including a failing download that keeps the last good copy).
+- **Secondary zones:** a real primary and secondary on loopback. Transfer at startup, refresh by
+  timer, NOTIFY sent by the `Notifier` and answered by the secondary, NOTIFY from the wrong
+  address (REFUSED) or for an unknown zone (NOTAUTH), a lower serial ignored, serial wrap-around,
+  and expiry turning the zone into SERVFAIL.
 - **Metrics and dashboard:** Prometheus output and histogram percentiles, JSON for hostile query
   names (`<img onerror=…>` comes out escaped), CSP headers, no `innerHTML` in the page script,
   and the reload guards: POST only, loopback only, same-origin only, Host header checked.

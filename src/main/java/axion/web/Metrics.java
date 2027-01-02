@@ -9,11 +9,14 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import axion.dnssec.ValidatingResolver;
+import axion.filter.BlockingFilter;
 import axion.protocol.Rcode;
 import axion.resolver.CoalescingResolver;
 import axion.resolver.DnsCache;
 import axion.resolver.NetworkTransport;
+import axion.server.Notifier;
 import axion.server.QueryHandler;
+import axion.server.SecondaryZones;
 import axion.server.Stats;
 import axion.server.ZoneReloader;
 
@@ -28,7 +31,13 @@ public final class Metrics implements AutoCloseable {
 
     /** What there is to report on. Everything but {@code stats} may be null. */
     public record Sources(Stats stats, DnsCache cache, CoalescingResolver coalescing, ValidatingResolver validator,
-                          NetworkTransport upstream, ZoneReloader zones, String version, String mode) {}
+                          NetworkTransport upstream, ZoneReloader zones, BlockingFilter blocking,
+                          SecondaryZones secondaries, Notifier notifier, String version, String mode) {
+        public Sources(Stats stats, DnsCache cache, CoalescingResolver coalescing, ValidatingResolver validator,
+                       NetworkTransport upstream, ZoneReloader zones, String version, String mode) {
+            this(stats, cache, coalescing, validator, upstream, zones, null, null, null, version, mode);
+        }
+    }
 
     /** One second of traffic: rate and latency percentiles estimated from the histogram. */
     public record Sample(long epochMillis, double qps, double p50Millis, double p99Millis) {}
@@ -132,6 +141,16 @@ public final class Metrics implements AutoCloseable {
         counter(out, "axion_truncated_responses_total", "UDP responses truncated, telling the client to retry over TCP.", st.truncatedCount());
         counter(out, "axion_rate_limited_total", "UDP queries dropped by the per-client rate limit.", st.rateLimitedCount());
 
+        if (s.blocking() != null) {
+            counter(out, "axion_blocked_queries_total", "Queries answered from the blocklist instead of resolved.", st.blockedCount());
+            help(out, "axion_blocklist_rules", "gauge", "Names blocked, and names allowed in spite of the blocklists.");
+            out.append("axion_blocklist_rules{kind=\"block\"} ").append(s.blocking().size()).append('\n');
+            out.append("axion_blocklist_rules{kind=\"allow\"} ").append(s.blocking().allowedSize()).append('\n');
+            counter(out, "axion_blocklist_loads_total", "Blocklist files and URLs loaded successfully.", s.blocking().refreshes());
+            counter(out, "axion_blocklist_load_failures_total", "Blocklist loads that failed (the last good copy stays in use).",
+                    s.blocking().failures());
+        }
+
         if (s.cache() != null) {
             help(out, "axion_cache_entries", "gauge", "RRsets in the cache.");
             out.append("axion_cache_entries ").append(s.cache().size()).append('\n');
@@ -153,22 +172,47 @@ public final class Metrics implements AutoCloseable {
             counter(out, "axion_upstream_failures_total", "Upstream queries that timed out or failed.", s.upstream().failedCount());
             counter(out, "axion_upstream_tcp_retries_total", "Truncated upstream answers retried over TCP.", s.upstream().tcpRetryCount());
         }
-        if (s.zones() != null) {
+        List<SecondaryZones.Status> secondaries = s.secondaries() == null ? List.of() : s.secondaries().statuses();
+        if (s.zones() != null || !secondaries.isEmpty()) {
             help(out, "axion_zone_records", "gauge", "Records in each served zone.");
-            for (ZoneReloader.ZoneInfo z : s.zones().zones()) {
-                out.append("axion_zone_records{zone=\"").append(label(z.origin())).append("\"} ").append(z.records()).append('\n');
+            if (s.zones() != null) {
+                for (ZoneReloader.ZoneInfo z : s.zones().zones()) zoneLine(out, "axion_zone_records", z.origin(), "file", z.records());
             }
+            for (SecondaryZones.Status z : secondaries) if (z.loaded()) zoneLine(out, "axion_zone_records", z.origin(), "secondary", z.records());
             help(out, "axion_zone_serial", "gauge", "SOA serial of each served zone.");
-            for (ZoneReloader.ZoneInfo z : s.zones().zones()) {
-                out.append("axion_zone_serial{zone=\"").append(label(z.origin())).append("\"} ").append(z.serial()).append('\n');
+            if (s.zones() != null) {
+                for (ZoneReloader.ZoneInfo z : s.zones().zones()) zoneLine(out, "axion_zone_serial", z.origin(), "file", z.serial());
             }
+            for (SecondaryZones.Status z : secondaries) if (z.loaded()) zoneLine(out, "axion_zone_serial", z.origin(), "secondary", z.serial());
+        }
+        if (s.zones() != null) {
             counter(out, "axion_zone_reloads_total", "Successful zone reloads.", s.zones().reloads());
             counter(out, "axion_zone_reload_failures_total", "Zone reloads rejected because a file did not parse.", s.zones().failures());
+        }
+        if (s.secondaries() != null) {
+            help(out, "axion_secondary_zone_up", "gauge", "1 if a copy of the secondary zone is being served, 0 if it is missing or expired.");
+            for (SecondaryZones.Status z : secondaries) zoneLine(out, "axion_secondary_zone_up", z.origin(), null, z.loaded() ? 1 : 0);
+            counter(out, "axion_zone_transfers_total", "Zone transfers (AXFR) received from primaries.", s.secondaries().transfers());
+            counter(out, "axion_zone_transfer_failures_total", "Serial checks or transfers that failed.", s.secondaries().failures());
+            counter(out, "axion_notify_received_total", "NOTIFY messages accepted from primaries.", s.secondaries().notifiesReceived());
+            counter(out, "axion_notify_refused_total", "NOTIFY messages refused: an unknown zone or the wrong sender.",
+                    s.secondaries().notifiesRefused());
+        }
+        if (s.notifier() != null) {
+            counter(out, "axion_notify_sent_total", "NOTIFY messages sent to secondaries, retries included.", s.notifier().sent());
+            counter(out, "axion_notify_acknowledged_total", "NOTIFY messages the secondary acknowledged.", s.notifier().acknowledged());
+            counter(out, "axion_notify_failed_total", "NOTIFY messages given up on or refused.", s.notifier().failed());
         }
         Runtime rt = Runtime.getRuntime();
         help(out, "axion_memory_used_bytes", "gauge", "Heap memory in use.");
         out.append("axion_memory_used_bytes ").append(rt.totalMemory() - rt.freeMemory()).append('\n');
         return out.toString();
+    }
+
+    private static void zoneLine(StringBuilder out, String metric, String zone, String source, long value) {
+        out.append(metric).append("{zone=\"").append(label(zone)).append('"');
+        if (source != null) out.append(",source=\"").append(source).append('"');
+        out.append("} ").append(value).append('\n');
     }
 
     private static void help(StringBuilder out, String name, String type, String help) {
@@ -226,14 +270,54 @@ public final class Metrics implements AutoCloseable {
         else j.begin().field("sent", s.upstream().sentCount()).field("failed", s.upstream().failedCount())
                 .field("tcpRetries", s.upstream().tcpRetryCount()).end();
 
+        j.key("blocking");
+        if (s.blocking() == null) j.nullValue();
+        else {
+            j.begin().field("mode", s.blocking().mode().name().toLowerCase(Locale.ROOT)).field("blocked", st.blockedCount())
+                    .field("rules", s.blocking().size()).field("allowed", s.blocking().allowedSize())
+                    .field("failures", s.blocking().failures());
+            j.key("sources").beginArray();
+            for (BlockingFilter.SourceStatus src : s.blocking().sources()) {
+                j.begin().field("source", src.source()).field("allowlist", src.allowlist()).field("rules", src.rules())
+                        .field("loadedAt", src.loadedAt()).field("error", src.error()).end();
+            }
+            j.endArray();
+            j.key("top").beginArray();
+            for (Stats.NameCount n : st.topBlocked(10)) j.begin().field("name", n.name()).field("count", n.count()).end();
+            j.endArray();
+            j.end();
+        }
+
         j.key("zones").beginArray();
         if (s.zones() != null) {
             for (ZoneReloader.ZoneInfo z : s.zones().zones()) {
                 j.begin().field("origin", z.origin()).field("serial", z.serial()).field("records", z.records())
-                        .field("file", z.file()).end();
+                        .field("source", "file").field("file", z.file()).end();
+            }
+        }
+        if (s.secondaries() != null) {
+            for (SecondaryZones.Status z : s.secondaries().statuses()) {
+                j.begin().field("origin", z.origin()).field("serial", z.serial()).field("records", z.records())
+                        .field("source", "secondary").field("primary", z.primary()).field("loaded", z.loaded())
+                        .field("lastTransfer", z.lastTransferMillis()).field("lastCheck", z.lastCheckMillis())
+                        .field("expiresAt", z.expiresAtMillis()).field("error", z.lastError())
+                        .field("transfers", z.transfers()).field("failures", z.failures()).end();
             }
         }
         j.endArray();
+        j.key("notify");
+        if (s.secondaries() == null && s.notifier() == null) j.nullValue();
+        else {
+            j.begin();
+            if (s.secondaries() != null) {
+                j.field("received", s.secondaries().notifiesReceived()).field("refused", s.secondaries().notifiesRefused());
+            }
+            if (s.notifier() != null) {
+                j.field("targets", s.notifier().targets()).field("sent", s.notifier().sent())
+                        .field("acknowledged", s.notifier().acknowledged()).field("failed", s.notifier().failed());
+            }
+            j.end();
+        }
         j.key("reload");
         if (s.zones() == null) j.nullValue();
         else j.begin().field("count", s.zones().reloads()).field("failures", s.zones().failures())
@@ -253,7 +337,7 @@ public final class Metrics implements AutoCloseable {
             j.begin().field("t", q.epochMillis()).field("client", q.client()).field("protocol", q.protocol())
                     .field("name", q.name()).field("type", q.type()).field("rcode", q.rcode())
                     .field("answers", q.answers()).field("aa", q.authoritative()).field("ad", q.authenticated())
-                    .field("ms", q.millis()).end();
+                    .field("blocked", q.blocked()).field("ms", q.millis()).end();
         }
         j.endArray();
         j.end();

@@ -88,6 +88,17 @@ public final class Zone {
         return soa;
     }
 
+    /** The SOA serial: the zone's version number. */
+    public long serial() {
+        return ((RData.SOA) soa.data()).serial();
+    }
+
+    /** True if {@code after} is a later serial than {@code before}, in RFC 1982 arithmetic (it wraps at 2^32). */
+    public static boolean serialNewer(long before, long after) {
+        long diff = (after - before) & 0xFFFFFFFFL;
+        return diff != 0 && diff < 0x80000000L;
+    }
+
     public int recordCount() {
         return allRecords.size();
     }

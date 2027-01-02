@@ -89,7 +89,11 @@ public record Message(Header header, List<Question> questions, List<ResourceReco
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();
-        sb.append(";; ->>HEADER<<- opcode: ").append(header.opcode() == Header.OPCODE_QUERY ? "QUERY" : header.opcode())
+        sb.append(";; ->>HEADER<<- opcode: ").append(switch (header.opcode()) {
+                    case Header.OPCODE_QUERY -> "QUERY";
+                    case Header.OPCODE_NOTIFY -> "NOTIFY";
+                    default -> Integer.toString(header.opcode());
+                })
                 .append(", status: ").append(Rcode.toString(rcode()))
                 .append(", id: ").append(id()).append('\n');
         sb.append(";; flags:");

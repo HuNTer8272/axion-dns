@@ -142,3 +142,6 @@ button[disabled] { opacity: 0.6; cursor: default; }
 
 h1 { display: flex; align-items: center; gap: 10px; }
 h1 .logo { flex: none; border-radius: 7px; }
+td.zone { white-space: normal; overflow-wrap: anywhere; }
+td.zone .flag { white-space: nowrap; margin: 2px 0 0; }
+[hidden] { display: none !important; }

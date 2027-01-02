@@ -274,6 +274,28 @@ function render() {
     $('k-dnssec').textContent = 'off';
     $('k-dnssec-sub').textContent = d.cache ? 'validation disabled' : 'not resolving';
   }
+  if (d.blocking) {
+    const b = d.blocking;
+    $('k-blocked').textContent = compact(b.blocked);
+    const share = d.queries ? b.blocked / d.queries * 100 : 0;
+    const sub = $('k-blocked-sub');
+    const text = `${nf1.format(share)}% of queries · ${compact(b.rules)} names listed`;
+    const broken = b.sources.filter((src) => src.error);
+    if (broken.length) setStatus(sub, 'warning', `${broken.length} of ${b.sources.length} lists failed to load`);
+    else sub.textContent = text;
+  } else {
+    $('k-blocked').textContent = 'off';
+    $('k-blocked-sub').textContent = 'no blocklists';
+  }
+  $('blocked-card').hidden = !d.blocking;
+  if (d.blocking) {
+    const b = d.blocking;
+    $('blocked-info').textContent = `Answered with ${b.mode === 'nxdomain' ? 'NXDOMAIN' : '0.0.0.0 / ::'} · ${b.sources.length} ${b.sources.length === 1 ? 'list' : 'lists'}`
+      + (b.allowed ? ` · ${compact(b.allowed)} allowed` : '');
+    $('top-blocked').tBodies[0].replaceChildren(...(b.top.length ? b.top.map((n) =>
+      el('tr', {}, el('td', { class: 'name', title: n.name }, n.name), el('td', { class: 'num' }, nf.format(n.count))))
+      : [el('tr', {}, el('td', { colspan: '2' }, 'Nothing blocked yet'))]));
+  }
   if (d.upstream) {
     $('k-up').textContent = compact(d.upstream.failed);
     const rate = d.upstream.sent ? d.upstream.failed / d.upstream.sent * 100 : 0;
@@ -305,15 +327,34 @@ function render() {
     el('tr', {}, el('td', { class: 'name', title: n.name }, n.name), el('td', { class: 'num' }, nf.format(n.count))))
     : [el('tr', {}, el('td', { colspan: '2' }, 'No queries yet'))]));
 
-  $('zones').tBodies[0].replaceChildren(...(d.zones.length ? d.zones.map((z) =>
-    el('tr', { title: z.file }, el('td', { class: 'name' }, z.origin), el('td', { class: 'num' }, String(z.serial)),
-      el('td', { class: 'num' }, nf.format(z.records))))
-    : [el('tr', {}, el('td', { colspan: '3' }, 'No zone files loaded'))]));
-  $('reload').disabled = !d.reload;
+  $('zones').tBodies[0].replaceChildren(...(d.zones.length ? d.zones.map((z) => {
+    const zoneCell = el('td', { class: 'zone' }, z.origin);
+    if (z.source === 'secondary') {
+      if (!z.loaded) {
+        const tag = el('span', { class: 'flag' });
+        setStatus(tag, 'critical', z.lastTransfer ? 'expired' : 'waiting');
+        zoneCell.append(' ', tag);
+      } else {
+        zoneCell.append(' ', el('span', { class: 'flag' }, 'secondary'));
+        if (z.error) zoneCell.append(' ', el('span', { class: 'flag' }, 'stale'));
+      }
+    }
+    const title = z.source === 'secondary'
+      ? `copied from ${z.primary}` + (z.lastTransfer ? ` · transferred ${clock(z.lastTransfer)}` : '')
+        + (z.lastCheck ? ` · checked ${clock(z.lastCheck)}` : '') + (z.error ? ` · last check failed: ${z.error}` : '')
+      : z.file;
+    return el('tr', { title }, zoneCell,
+      el('td', { class: 'num' }, z.loaded === false ? '–' : String(z.serial)),
+      el('td', { class: 'num' }, z.loaded === false ? '–' : nf.format(z.records)));
+  })
+    : [el('tr', {}, el('td', { colspan: '3' }, 'No zones loaded'))]));
+  $('reload').hidden = !d.reload;
   const info = $('reload-info');
   if (d.reload) {
     if (d.reload.error) setStatus(info, 'critical', `Last reload failed: ${d.reload.error}`);
     else info.textContent = `${nf.format(d.reload.count)} ${d.reload.count === 1 ? 'reload' : 'reloads'} · last at ${clock(d.reload.last)} · files are watched`;
+  } else if (d.zones.length) {
+    info.textContent = 'Copied from primaries; hover a zone for details';
   } else {
     info.textContent = 'Serve zone files with --zone';
   }
@@ -323,6 +364,7 @@ function render() {
       const flags = el('td', {});
       if (q.aa) flags.append(el('span', { class: 'flag', title: 'authoritative answer' }, 'aa'));
       if (q.ad) flags.append(el('span', { class: 'flag', title: 'DNSSEC validated' }, 'ad'));
+      if (q.blocked) flags.append(el('span', { class: 'flag', title: 'answered from the blocklist' }, 'blocked'));
       return el('tr', {}, el('td', {}, clock(q.t)), el('td', {}, q.client), el('td', {}, q.protocol),
         el('td', { class: 'name', title: q.name }, q.name), el('td', {}, q.type), el('td', {}, q.rcode),
         el('td', { class: 'num' }, String(q.answers)), flags, el('td', { class: 'num' }, nf2.format(q.ms)));

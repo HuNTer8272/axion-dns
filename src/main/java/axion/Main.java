@@ -28,6 +28,7 @@ import javax.net.ssl.TrustManagerFactory;
 
 import axion.bench.LoadGenerator;
 import axion.dnssec.ValidatingResolver;
+import axion.filter.BlockingFilter;
 import axion.protocol.Message;
 import axion.protocol.Names;
 import axion.protocol.Question;
@@ -44,8 +45,10 @@ import axion.resolver.Resolver;
 import axion.resolver.TlsTransport;
 import axion.resolver.Upstream;
 import axion.server.DnsServer;
+import axion.server.Notifier;
 import axion.server.QueryHandler;
 import axion.server.RateLimiter;
+import axion.server.SecondaryZones;
 import axion.server.Stats;
 import axion.server.ZoneReloader;
 import axion.web.AdminServer;
@@ -90,7 +93,20 @@ public final class Main {
               --https-port PORT     also serve DNS over HTTPS on this port (usually 443)
               --tls-keystore FILE   PKCS#12 keystore with the certificate for TLS and HTTPS
               --tls-password PASS   its password (or set AXION_TLS_PASSWORD)
-              --transfer-acl WHO    who may AXFR a zone: loopback, private or any (default loopback)
+              --transfer-acl WHO    who may AXFR a zone: loopback, private, any, or IP addresses,
+                                      comma-separated (default loopback; --notify targets are added)
+              --secondary ZONE@HOST[:PORT]
+                                    serve a copy of ZONE, transferred from the primary HOST and kept
+                                      fresh by its SOA timers and NOTIFY; repeatable
+              --notify HOST[:PORT]  send NOTIFY to this secondary when a zone file's serial goes up;
+                                      repeatable
+              --blocklist FILE|URL  block the names in a hosts file, domain list or Adblock-style
+                                      list (recursive answers only); repeatable
+              --allowlist FILE|URL  never block the names in this list; repeatable
+              --allow NAME          never block NAME or anything under it; repeatable
+              --block-mode MODE     null (0.0.0.0 and ::, the default) or nxdomain
+              --blocklist-refresh HOURS
+                                    download blocklist URLs again this often, 0 to never (default 24)
               --rate-limit QPS      UDP queries per second per client, 0 for none (default 50)
               --cache-size N        maximum cached RRsets (default 10000)
               --quiet               do not log each query
@@ -177,6 +193,13 @@ public final class Main {
         Path keystore = null;
         String keystorePassword = System.getenv("AXION_TLS_PASSWORD");
         String transferAcl = "loopback";
+        List<SecondaryZones.Config> secondaries = new ArrayList<>();
+        List<InetSocketAddress> notifyTargets = new ArrayList<>();
+        List<String> blocklists = new ArrayList<>();
+        List<String> allowlists = new ArrayList<>();
+        List<String> allowNames = new ArrayList<>();
+        BlockingFilter.Mode blockMode = BlockingFilter.Mode.NULL;
+        int blocklistRefreshHours = 24;
         double rateLimit = 50;
         int cacheSize = 10_000;
         InetAddress httpBind = InetAddress.getLoopbackAddress();
@@ -198,7 +221,15 @@ public final class Main {
                 case "--https-port" -> httpsPort = intValue(it, arg, 0, 65_535);
                 case "--tls-keystore" -> keystore = Path.of(value(it, arg));
                 case "--tls-password" -> keystorePassword = value(it, arg);
-                case "--transfer-acl" -> transferAcl = oneOf(value(it, arg), arg, "loopback", "private", "any");
+                case "--transfer-acl" -> transferAcl = value(it, arg);
+                case "--secondary" -> secondaries.add(parsed(() -> SecondaryZones.Config.parse(value(it, arg))));
+                case "--notify" -> notifyTargets.add(parsed(() -> Notifier.parseTarget(value(it, arg))));
+                case "--blocklist" -> blocklists.add(value(it, arg));
+                case "--allowlist" -> allowlists.add(value(it, arg));
+                case "--allow" -> allowNames.add(value(it, arg));
+                case "--block-mode" -> blockMode = BlockingFilter.Mode.valueOf(
+                        oneOf(value(it, arg), arg, "null", "nxdomain").toUpperCase(java.util.Locale.ROOT));
+                case "--blocklist-refresh" -> blocklistRefreshHours = intValue(it, arg, 0, 24 * 365);
                 case "--rate-limit" -> rateLimit = intValue(it, arg, 0, 1_000_000);
                 case "--cache-size" -> cacheSize = intValue(it, arg, 1, 10_000_000);
                 case "--quiet" -> Logger.getLogger("axion.server.QueryHandler").setLevel(Level.WARNING);
@@ -219,6 +250,15 @@ public final class Main {
 
         List<Zone> zones = new ArrayList<>();
         for (Path file : zoneFiles) zones.add(ZoneParser.parse(file));
+        for (SecondaryZones.Config c : secondaries) {
+            for (Zone z : zones) {
+                if (Names.equal(z.origin(), c.origin())) {
+                    throw new UsageException("zone " + c.origin() + " is given both as --zone and as --secondary");
+                }
+            }
+        }
+        if (!allowNames.isEmpty() && blocklists.isEmpty()) throw new UsageException("--allow needs --blocklist");
+        if (!allowlists.isEmpty() && blocklists.isEmpty()) throw new UsageException("--allowlist needs --blocklist");
 
         DnsCache cache = new DnsCache(cacheSize);
         NetworkTransport transport = new NetworkTransport(UPSTREAM_TIMEOUT);
@@ -245,15 +285,29 @@ public final class Main {
         CoalescingResolver coalescing = resolver == null ? null : new CoalescingResolver(resolver);
         Predicate<InetAddress> allowed = openRecursion ? a -> true : QueryHandler.PRIVATE_CLIENTS;
         if (resolver != null) mode += openRecursion ? " (open to everyone)" : " (private networks only)";
-        Predicate<InetAddress> transfers = switch (transferAcl) {
-            case "any" -> a -> true;
-            case "private" -> QueryHandler.PRIVATE_CLIENTS;
-            default -> InetAddress::isLoopbackAddress;
-        };
+        Predicate<InetAddress> transfers = transferAcl(transferAcl, notifyTargets);
 
         SSLContext tls = tlsPort >= 0 || httpsPort >= 0 ? serverContext(keystore, keystorePassword) : null;
         Stats stats = new Stats();
         QueryHandler handler = new QueryHandler(zones, coalescing, allowed, transfers, stats);
+        BlockingFilter blocking = null;
+        if (!blocklists.isEmpty()) {
+            if (resolver == null) throw new UsageException("--blocklist needs recursion: blocking applies to resolved names only");
+            try {
+                blocking = new BlockingFilter(blocklists, allowlists, allowNames, blockMode);
+            } catch (IllegalArgumentException e) {
+                throw new UsageException(e.getMessage());
+            }
+            blocking.loadAll();
+            blocking.start(Duration.ofSeconds(Math.max(reloadSeconds, 2)), Duration.ofHours(blocklistRefreshHours));
+            handler.setBlocking(blocking);
+        }
+        SecondaryZones secondary = null;
+        if (!secondaries.isEmpty()) {
+            secondary = new SecondaryZones(secondaries, new NetworkTransport(Duration.ofSeconds(10)), handler);
+            handler.setNotifyHandler(secondary);
+        }
+        Notifier notifier = notifyTargets.isEmpty() ? null : new Notifier(notifyTargets);
         RateLimiter limiter = new RateLimiter(rateLimit, rateLimit * 2);
         DnsServer server = new DnsServer(handler, limiter, stats);
         server.start(bind, port);
@@ -268,15 +322,34 @@ public final class Main {
             System.out.printf("  DNS over HTTPS at https://%s:%d/dns-query%n", host, server.httpsPort());
         }
         for (Zone z : zones) System.out.printf("  zone %s (%d records)%n", z.origin(), z.recordCount());
+        for (SecondaryZones.Config c : secondaries) {
+            System.out.printf("  secondary zone %s from %s:%d%n", c.origin(), c.primary().getAddress().getHostAddress(), c.primary().getPort());
+        }
+        for (InetSocketAddress t : notifyTargets) {
+            System.out.printf("  NOTIFY goes to %s:%d%n", t.getAddress().getHostAddress(), t.getPort());
+        }
         System.out.println("  recursion: " + mode);
+        if (blocking != null) {
+            System.out.printf("  blocking %d names (%s answers) from %d list%s%s%n", blocking.size(),
+                    blockMode == BlockingFilter.Mode.NULL ? "0.0.0.0" : "NXDOMAIN", blocklists.size(),
+                    blocklists.size() == 1 ? "" : "s", blocking.allowedSize() > 0 ? ", " + blocking.allowedSize() + " allowed" : "");
+            for (BlockingFilter.SourceStatus src : blocking.sources()) {
+                if (src.error() != null) System.out.printf("    %s not loaded: %s%n", src.source(), src.error());
+            }
+        }
+        if (secondary != null) secondary.start();
 
         ZoneReloader reloader = zoneFiles.isEmpty() ? null : new ZoneReloader(zoneFiles, zones, handler);
+        if (notifier != null) {
+            if (reloader != null) reloader.onNewSerial(notifier::notify);
+            for (Zone z : zones) notifier.notify(z);
+        }
         if (reloader != null && reloadSeconds > 0) {
             reloader.start(Duration.ofSeconds(reloadSeconds));
             System.out.printf("  zone files are checked for changes every %ds%n", reloadSeconds);
         }
         Metrics metrics = new Metrics(new Metrics.Sources(stats, resolver == null ? null : cache, coalescing, validating,
-                resolver == null ? null : transport, reloader, VERSION, mode));
+                resolver == null ? null : transport, reloader, blocking, secondary, notifier, VERSION, mode));
         metrics.startSampling();
         AdminServer admin = null;
         if (httpPort >= 0) {
@@ -293,15 +366,55 @@ public final class Main {
         System.out.printf("  try: axion query cloudflare.com @%s -p %d --dnssec%n", host, server.port());
 
         AdminServer adminServer = admin;
+        BlockingFilter blockingFilter = blocking;
+        SecondaryZones secondaryZones = secondary;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (adminServer != null) adminServer.close();
             metrics.close();
             if (reloader != null) reloader.close();
+            if (blockingFilter != null) blockingFilter.close();
+            if (secondaryZones != null) secondaryZones.close();
             server.close();
             System.out.println("\nAxionDNS stopped. " + stats.summary()
                     + String.format(" cache: %d entries, %d hits, %d misses", cache.size(), cache.hits(), cache.misses())
                     + (coalescing == null ? "" : ", coalesced: " + coalescing.coalescedCount()));
         }));
+    }
+
+    /** {@code --transfer-acl}: keywords and addresses, comma-separated. Secondaries we notify may always transfer. */
+    static Predicate<InetAddress> transferAcl(String spec, List<InetSocketAddress> notifyTargets) {
+        Predicate<InetAddress> acl = a -> false;
+        for (String part : spec.split(",")) {
+            String p = part.trim();
+            Predicate<InetAddress> one = switch (p) {
+                case "any" -> a -> true;
+                case "private" -> QueryHandler.PRIVATE_CLIENTS;
+                case "loopback" -> InetAddress::isLoopbackAddress;
+                default -> {
+                    if (p.isEmpty() || !(p.indexOf(':') >= 0 || p.chars().allMatch(c -> c == '.' || Character.isDigit(c)))) {
+                        throw new UsageException("--transfer-acl takes loopback, private, any or IP addresses, not " + p);
+                    }
+                    try {
+                        InetAddress address = InetAddress.getByName(p);
+                        yield address::equals;
+                    } catch (IOException e) {
+                        throw new UsageException("bad address in --transfer-acl: " + p);
+                    }
+                }
+            };
+            acl = acl.or(one);
+        }
+        for (InetSocketAddress t : notifyTargets) acl = acl.or(t.getAddress()::equals);
+        return acl;
+    }
+
+    /** Turns a parser's IllegalArgumentException into a usage error. */
+    private static <T> T parsed(java.util.function.Supplier<T> parser) {
+        try {
+            return parser.get();
+        } catch (IllegalArgumentException e) {
+            throw new UsageException(e.getMessage());
+        }
     }
 
     private static Upstream upstream(String spec, NetworkTransport transport) throws IOException, GeneralSecurityException {

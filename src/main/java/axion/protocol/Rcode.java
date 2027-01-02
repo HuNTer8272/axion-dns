@@ -8,6 +8,8 @@ public final class Rcode {
     public static final int NXDOMAIN = 3;
     public static final int NOTIMP = 4;
     public static final int REFUSED = 5;
+    /** The server is not authoritative for the zone (RFC 2136); used to turn away a NOTIFY. */
+    public static final int NOTAUTH = 9;
 
     private Rcode() {}
 
@@ -19,6 +21,7 @@ public final class Rcode {
             case NXDOMAIN -> "NXDOMAIN";
             case NOTIMP -> "NOTIMP";
             case REFUSED -> "REFUSED";
+            case NOTAUTH -> "NOTAUTH";
             default -> "RCODE" + rcode;
         };
     }

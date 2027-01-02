@@ -9,6 +9,8 @@ public record Header(int id, boolean response, int opcode, boolean authoritative
                      boolean checkingDisabled, int rcode) {
 
     public static final int OPCODE_QUERY = 0;
+    /** A primary telling its secondaries that a zone changed (RFC 1996). */
+    public static final int OPCODE_NOTIFY = 4;
 
     public Header {
         if (id < 0 || id > 0xFFFF) throw new IllegalArgumentException("id out of range: " + id);

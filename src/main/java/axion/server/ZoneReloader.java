@@ -14,10 +14,10 @@ import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 
 import axion.protocol.Names;
-import axion.protocol.RData;
 import axion.protocol.ResourceRecord;
 import axion.zone.Zone;
 import axion.zone.ZoneParseException;
@@ -53,6 +53,7 @@ public final class ZoneReloader implements AutoCloseable {
     private volatile long failures;
     private volatile long lastReloadMillis;
     private volatile String lastError;
+    private volatile Consumer<Zone> onNewSerial = z -> {};
 
     /**
      * @param files the zone files being served
@@ -66,6 +67,11 @@ public final class ZoneReloader implements AutoCloseable {
         this.loaded = describe(zones);
         this.current = List.copyOf(zones);
         this.lastReloadMillis = System.currentTimeMillis();
+    }
+
+    /** Called after a reload for each zone that is new or whose serial went up: how NOTIFY gets sent. */
+    public void onNewSerial(Consumer<Zone> listener) {
+        this.onNewSerial = listener;
     }
 
     /** Starts polling the files every {@code interval}. */
@@ -120,10 +126,11 @@ public final class ZoneReloader implements AutoCloseable {
             LOG.info("zone " + z.origin() + " reloaded (" + serial + ", " + z.records() + " records)");
             Set<ResourceRecord> previous = oldContent.get(Names.key(z.origin()));
             boolean contentChanged = previous == null || !previous.equals(new HashSet<>(zoneByOrigin(zones, z.origin()).transferRecords()));
-            if (before != null && contentChanged && !serialIncreased(before, z.serial())) {
+            if (before != null && contentChanged && !Zone.serialNewer(before, z.serial())) {
                 LOG.warning("zone " + z.origin() + " changed but its SOA serial did not increase; "
                         + "secondary servers will not notice the change");
             }
+            if (before == null || Zone.serialNewer(before, z.serial())) onNewSerial.accept(zoneByOrigin(zones, z.origin()));
             if (!summary.isEmpty()) summary.append("; ");
             summary.append(z.origin()).append(' ').append(serial);
         }
@@ -135,18 +142,11 @@ public final class ZoneReloader implements AutoCloseable {
         throw new IllegalStateException("zone vanished: " + origin);
     }
 
-    /** RFC 1982 serial number arithmetic: the serial wraps around at 2^32. */
-    private static boolean serialIncreased(long before, long after) {
-        long diff = (after - before) & 0xFFFFFFFFL;
-        return diff != 0 && diff < 0x80000000L;
-    }
-
     private List<ZoneInfo> describe(List<Zone> zones) {
         List<ZoneInfo> out = new ArrayList<>();
         for (int i = 0; i < zones.size(); i++) {
             Zone z = zones.get(i);
-            long serial = z.soa().data() instanceof RData.SOA soa ? soa.serial() : 0;
-            out.add(new ZoneInfo(z.origin(), serial, z.recordCount(), files.get(i).toString()));
+            out.add(new ZoneInfo(z.origin(), z.serial(), z.recordCount(), files.get(i).toString()));
         }
         return out;
     }

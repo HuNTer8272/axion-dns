@@ -23,6 +23,7 @@
     <div class="tile"><div class="k">Queries answered</div><div class="v" id="k-total">–</div><div class="s" id="k-total-sub"></div></div>
     <div class="tile"><div class="k">Cache hit rate</div><div class="v" id="k-cache">–</div><div class="s" id="k-cache-sub"></div></div>
     <div class="tile"><div class="k">DNSSEC validated</div><div class="v" id="k-dnssec">–</div><div class="s" id="k-dnssec-sub"></div></div>
+    <div class="tile"><div class="k">Blocked</div><div class="v" id="k-blocked">–</div><div class="s" id="k-blocked-sub"></div></div>
     <div class="tile"><div class="k">Upstream failures</div><div class="v" id="k-up">–</div><div class="s" id="k-up-sub"></div></div>
     <div class="tile"><div class="k">Uptime</div><div class="v" id="k-uptime">–</div><div class="s" id="k-uptime-sub"></div></div>
   </section>
@@ -52,6 +53,11 @@
       <h2>Top names</h2>
       <p class="sub">Most asked-for since start</p>
       <div class="table-wrap"><table id="top"><thead><tr><th>Name</th><th class="num">Queries</th></tr></thead><tbody></tbody></table></div>
+    </section>
+    <section class="card" id="blocked-card" hidden>
+      <h2>Top blocked</h2>
+      <p class="sub" id="blocked-info"></p>
+      <div class="table-wrap"><table id="top-blocked"><thead><tr><th>Name</th><th class="num">Blocked</th></tr></thead><tbody></tbody></table></div>
     </section>
     <section class="card">
       <div class="row-head">

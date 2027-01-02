@@ -3,12 +3,17 @@ package axion.web;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.InetAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 
+import axion.filter.BlockingFilter;
+import axion.protocol.Message;
+import axion.protocol.RecordType;
+import axion.server.QueryHandler;
 import axion.server.Stats;
 
 class MetricsTest {
@@ -44,6 +49,28 @@ class MetricsTest {
         assertTrue(text.contains("axion_build_info{version=\"1.2.3\"} 1"));
         assertTrue(text.contains("axion_query_duration_seconds_bucket{le=\"0.0001\"}"), "plain decimals, not 1.0E-4");
         assertTrue(text.contains("axion_query_duration_seconds_bucket{le=\"+Inf\"}"));
+    }
+
+    @Test
+    void blockingIsReported() {
+        Stats stats = new Stats();
+        BlockingFilter filter = BlockingFilter.of("0.0.0.0 ads.example\n0.0.0.0 t.example\n", BlockingFilter.Mode.NULL);
+        QueryHandler handler = new QueryHandler(List.of(), q -> { throw new AssertionError("resolved " + q); },
+                a -> true, stats);
+        handler.setBlocking(filter);
+        handler.handle(Message.query(1, "ads.example", RecordType.A, true).encode(),
+                InetAddress.getLoopbackAddress(), QueryHandler.Protocol.UDP);
+        Metrics metrics = new Metrics(new Metrics.Sources(stats, null, null, null, null, null, filter, null, null, "1", "test"));
+        String text = metrics.prometheus();
+        for (String line : text.split("\n")) {
+            if (!line.startsWith("#")) assertTrue(SAMPLE.matcher(line).matches(), "not a Prometheus sample: " + line);
+        }
+        assertTrue(text.contains("axion_blocked_queries_total 1"), text);
+        assertTrue(text.contains("axion_blocklist_rules{kind=\"block\"} 2"), text);
+        String json = metrics.json();
+        assertTrue(json.contains("\"blocking\":{\"mode\":\"null\",\"blocked\":1,\"rules\":2"), json);
+        assertTrue(json.contains("\"top\":[{\"name\":\"ads.example.\",\"count\":1}]"), json);
+        assertTrue(json.contains("\"blocked\":true"), json);
     }
 
     @Test

@@ -1,8 +1,10 @@
 package axion.server;
 
 import java.io.IOException;
+import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -10,12 +12,14 @@ import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import axion.filter.BlockingFilter;
 import axion.protocol.DnsClass;
 import axion.protocol.Header;
 import axion.protocol.Message;
 import axion.protocol.MessageFormatException;
 import axion.protocol.Names;
 import axion.protocol.Question;
+import axion.protocol.RData;
 import axion.protocol.Rcode;
 import axion.protocol.RecordType;
 import axion.protocol.ResourceRecord;
@@ -32,6 +36,10 @@ public final class QueryHandler {
     private static final int EDNS_PAYLOAD = 1232;
     private static final int MAX_TCP_MESSAGE = 65_535;
     private static final int TRANSFER_BATCH = 100;
+    /** How long clients may cache a blocked answer. Short, so unblocking takes effect quickly. */
+    private static final long BLOCKED_TTL = 60;
+    private static final Inet4Address NULL_V4 = (Inet4Address) address(new byte[4]);
+    private static final Inet6Address NULL_V6 = (Inet6Address) address(new byte[16]);
 
     /** Loopback and private-network clients: the safe default for who may use recursion. */
     public static final Predicate<InetAddress> PRIVATE_CLIENTS = a -> a.isLoopbackAddress()
@@ -39,8 +47,29 @@ public final class QueryHandler {
             || a.isLinkLocalAddress()
             || (a instanceof Inet6Address && (a.getAddress()[0] & 0xFE) == 0xFC); // fc00::/7 unique local
 
-    /** Swapped as a whole on reload, so a query always sees one consistent set of zones. */
+    /**
+     * A zone being served, or a secondary zone we are responsible for but hold no data for yet
+     * (or any more): {@code zone} is null then, and queries for it get SERVFAIL.
+     */
+    private record Served(String origin, Zone zone) {}
+
+    /**
+     * Answers a NOTIFY (RFC 1996) for a zone: NOERROR if it was accepted, REFUSED if it came from
+     * the wrong server, NOTAUTH if we are not a secondary for that zone.
+     */
+    @FunctionalInterface
+    public interface NotifyHandler {
+        int notified(String zone, InetAddress source);
+    }
+
+    /** Zones from files, swapped as a whole on reload. */
     private volatile List<Zone> zones;
+    private volatile List<Zone> secondaryZones = List.of();
+    private volatile List<String> unavailableSecondaries = List.of();
+    /** Everything above, most specific first: what lookups search. */
+    private volatile List<Served> served;
+    private volatile BlockingFilter blocking;
+    private volatile NotifyHandler notifyHandler;
     private final Resolver resolver;
     private final Predicate<InetAddress> recursionAllowed;
     private final Predicate<InetAddress> transferAllowed;
@@ -60,7 +89,8 @@ public final class QueryHandler {
      */
     public QueryHandler(List<Zone> zones, Resolver resolver, Predicate<InetAddress> recursionAllowed,
                         Predicate<InetAddress> transferAllowed, Stats stats) {
-        this.zones = ordered(zones);
+        this.zones = List.copyOf(zones);
+        this.served = combine();
         this.resolver = resolver;
         this.recursionAllowed = recursionAllowed;
         this.transferAllowed = transferAllowed;
@@ -68,17 +98,44 @@ public final class QueryHandler {
     }
 
     /** Most specific zone first, so a child zone wins over its parent. */
-    private static List<Zone> ordered(List<Zone> zones) {
-        return zones.stream().sorted(Comparator.comparingInt((Zone z) -> -labelCount(z))).toList();
+    private List<Served> combine() {
+        List<Served> all = new ArrayList<>();
+        for (Zone z : zones) all.add(new Served(z.origin(), z));
+        for (Zone z : secondaryZones) all.add(new Served(z.origin(), z));
+        for (String origin : unavailableSecondaries) all.add(new Served(Names.absolute(origin), null));
+        all.sort(Comparator.comparingInt((Served s) -> -Names.labelCount(s.origin())));
+        return List.copyOf(all);
     }
 
-    /** Replaces the served zones at once; queries in progress finish with the old set. */
-    public void replaceZones(List<Zone> newZones) {
-        this.zones = ordered(newZones);
+    /** Replaces the zones loaded from files at once; queries in progress finish with the old set. */
+    public synchronized void replaceZones(List<Zone> newZones) {
+        this.zones = List.copyOf(newZones);
+        this.served = combine();
     }
 
+    /**
+     * Replaces the secondary zones: those with data, and the origins we are responsible for but
+     * cannot answer yet (never transferred, or expired).
+     */
+    public synchronized void replaceSecondaryZones(List<Zone> loaded, List<String> unavailable) {
+        this.secondaryZones = List.copyOf(loaded);
+        this.unavailableSecondaries = List.copyOf(unavailable);
+        this.served = combine();
+    }
+
+    /** Every zone with data, most specific first. */
     public List<Zone> zones() {
-        return zones;
+        return served.stream().map(Served::zone).filter(z -> z != null).toList();
+    }
+
+    /** Blocks names on the recursive path; null turns blocking off. */
+    public void setBlocking(BlockingFilter filter) {
+        this.blocking = filter;
+    }
+
+    /** Accepts NOTIFY messages; null answers them NOTIMP, as a server without secondaries should. */
+    public void setNotifyHandler(NotifyHandler handler) {
+        this.notifyHandler = handler;
     }
 
     /** Handles one request off the wire. Returns the encoded response, or null to send nothing. */
@@ -117,7 +174,8 @@ public final class QueryHandler {
             }
         }
 
-        Message response = answer(query, client);
+        Outcome outcome = respond(query, client);
+        Message response = outcome.message();
         byte[] out = response.encode();
         int limit = protocol == Protocol.UDP ? query.maxUdpPayload() : MAX_TCP_MESSAGE;
         boolean truncated = out.length > limit;
@@ -128,7 +186,7 @@ public final class QueryHandler {
         long elapsed = System.nanoTime() - start;
         if (q != null) {
             stats.answered(protocol, client, q.name(), q.type(), response.rcode(), response.answers().size(),
-                    response.header().authoritative(), response.header().authenticData(), elapsed);
+                    response.header().authoritative(), response.header().authenticData(), outcome.blocked(), elapsed);
         } else {
             stats.answered(response.rcode(), elapsed);
         }
@@ -144,8 +202,15 @@ public final class QueryHandler {
                 count, unit, count == 1 ? "" : "s", truncated ? " (truncated)" : "", nanos / 1e6));
     }
 
+    /** A response, and whether the blocklist decided it. */
+    private record Outcome(Message message, boolean blocked) {}
+
     /** Builds the response message for a parsed query. */
     public Message answer(Message query, InetAddress client) {
+        return respond(query, client).message();
+    }
+
+    private Outcome respond(Message query, InetAddress client) {
         Header h = query.header();
         boolean canRecurse = resolver != null && recursionAllowed.test(client);
         Message.Builder r = Message.builder()
@@ -158,28 +223,43 @@ public final class QueryHandler {
         boolean edns = query.opt().isPresent();
         boolean dnssecOk = query.dnssecOk();
 
-        if (h.opcode() != Header.OPCODE_QUERY) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
-        if (query.questions().size() != 1) return finish(r.rcode(Rcode.FORMERR), edns, dnssecOk);
+        if (h.opcode() == Header.OPCODE_NOTIFY) return plain(notify(query, client, r), edns, dnssecOk);
+        if (h.opcode() != Header.OPCODE_QUERY) return plain(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (query.questions().size() != 1) return plain(r.rcode(Rcode.FORMERR), edns, dnssecOk);
         Question q = query.question();
         r.question(q);
-        if (q.dnsClass() != DnsClass.IN && q.dnsClass() != DnsClass.ANY) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
-        if (q.type() == RecordType.OPT) return finish(r.rcode(Rcode.FORMERR), edns, dnssecOk);
-        if (q.type() == RecordType.IXFR) return finish(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
-        if (q.type() == RecordType.AXFR) return finish(r.rcode(Rcode.REFUSED), edns, dnssecOk); // TCP transfers never get here
+        if (q.dnsClass() != DnsClass.IN && q.dnsClass() != DnsClass.ANY) return plain(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (q.type() == RecordType.OPT) return plain(r.rcode(Rcode.FORMERR), edns, dnssecOk);
+        if (q.type() == RecordType.IXFR) return plain(r.rcode(Rcode.NOTIMP), edns, dnssecOk);
+        if (q.type() == RecordType.AXFR) return plain(r.rcode(Rcode.REFUSED), edns, dnssecOk); // TCP transfers never get here
 
         LookupResult result;
-        Zone zone = zoneFor(q.name());
-        if (zone != null) {
-            result = zone.lookup(q.name(), q.type());
+        boolean blocked = false;
+        Served match = servedFor(q.name());
+        if (match != null && match.zone() == null) {
+            result = LookupResult.serverFailure(); // a secondary zone with no data: not authoritative, not resolvable
+        } else if (match != null) {
+            result = match.zone().lookup(q.name(), q.type());
         } else if (canRecurse && h.recursionDesired()) {
-            try {
-                result = resolver.resolve(q, h.checkingDisabled());
-            } catch (IOException | RuntimeException e) {
-                LOG.warning("resolution failed for " + q + ": " + e.getMessage());
-                result = LookupResult.serverFailure();
+            BlockingFilter filter = blocking;
+            if (filter != null && filter.blocks(q.name())) {
+                blocked = true;
+                result = blockedResult(q, filter.mode());
+            } else {
+                try {
+                    result = resolver.resolve(q, h.checkingDisabled());
+                } catch (IOException | RuntimeException e) {
+                    LOG.warning("resolution failed for " + q + ": " + e.getMessage());
+                    result = LookupResult.serverFailure();
+                }
+                // A tracker hidden behind a CNAME on an innocent-looking name is still blocked.
+                if (filter != null && cnameLeadsToBlocked(result, filter)) {
+                    blocked = true;
+                    result = blockedResult(q, filter.mode());
+                }
             }
         } else {
-            return finish(r.rcode(Rcode.REFUSED), edns, dnssecOk);
+            return plain(r.rcode(Rcode.REFUSED), edns, dnssecOk);
         }
 
         // RFC 6840 §5.7-5.8: set AD only for clients that showed they understand it.
@@ -190,7 +270,55 @@ public final class QueryHandler {
                 .answers(forClient(result.answers(), q.type(), dnssecOk))
                 .authority(forClient(result.authority(), q.type(), dnssecOk))
                 .additional(forClient(result.additional(), q.type(), dnssecOk));
-        return finish(r, edns, dnssecOk);
+        if (blocked && edns) {
+            r.addAdditional(ResourceRecord.optWithError(EDNS_PAYLOAD, dnssecOk, ResourceRecord.EDE_BLOCKED, "blocklist"));
+            return new Outcome(r.build(), true);
+        }
+        return new Outcome(finish(r, edns, dnssecOk), blocked);
+    }
+
+    private static Outcome plain(Message.Builder r, boolean edns, boolean dnssecOk) {
+        return new Outcome(finish(r, edns, dnssecOk), false);
+    }
+
+    /** RFC 1996: acknowledge a NOTIFY for a zone we are a secondary for, and let the secondary refresh. */
+    private Message.Builder notify(Message query, InetAddress client, Message.Builder r) {
+        r.recursionAvailable(false);
+        if (query.questions().size() != 1) return r.rcode(Rcode.FORMERR);
+        Question q = query.question();
+        r.question(q);
+        NotifyHandler handler = notifyHandler;
+        if (handler == null || q.type() != RecordType.SOA) return r.rcode(Rcode.NOTIMP);
+        int rcode = handler.notified(q.name(), client);
+        return r.rcode(rcode).authoritative(rcode == Rcode.NOERROR);
+    }
+
+    /** What a blocked name answers: an unroutable address, no data, or NXDOMAIN. */
+    private static LookupResult blockedResult(Question q, BlockingFilter.Mode mode) {
+        if (mode == BlockingFilter.Mode.NXDOMAIN) {
+            return new LookupResult(Rcode.NXDOMAIN, false, List.of(), List.of(), List.of());
+        }
+        List<ResourceRecord> answers = switch (q.type()) {
+            case RecordType.A -> List.of(ResourceRecord.of(q.name(), BLOCKED_TTL, new RData.A(NULL_V4)));
+            case RecordType.AAAA -> List.of(ResourceRecord.of(q.name(), BLOCKED_TTL, new RData.AAAA(NULL_V6)));
+            default -> List.of();
+        };
+        return new LookupResult(Rcode.NOERROR, false, answers, List.of(), List.of());
+    }
+
+    private static boolean cnameLeadsToBlocked(LookupResult result, BlockingFilter filter) {
+        for (ResourceRecord rr : result.answers()) {
+            if (rr.data() instanceof RData.CNAME c && filter.blocks(c.target())) return true;
+        }
+        return false;
+    }
+
+    private static InetAddress address(byte[] bytes) {
+        try {
+            return InetAddress.getByAddress(bytes);
+        } catch (UnknownHostException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /** RFC 4035 §3.2.1: DNSSEC records go only to clients that set DO, unless they asked for that type. */
@@ -202,7 +330,8 @@ public final class QueryHandler {
     /** An AXFR stream for an exact zone apex, or null if the client may not have it. */
     private List<byte[]> transfer(Message query, InetAddress client) {
         Question q = query.question();
-        Zone zone = zoneFor(q.name());
+        Served match = servedFor(q.name());
+        Zone zone = match == null ? null : match.zone();
         if (zone == null || !Names.equal(zone.origin(), q.name()) || !transferAllowed.test(client)) return null;
         List<byte[]> out = new ArrayList<>();
         List<ResourceRecord> batch = new ArrayList<>();
@@ -241,19 +370,16 @@ public final class QueryHandler {
         return Message.builder().id(id).response(true).rcode(Rcode.FORMERR).build().encode();
     }
 
-    private Zone zoneFor(String name) {
-        for (Zone z : zones) {
-            if (z.contains(name)) return z;
+    private Served servedFor(String name) {
+        for (Served s : served) {
+            if (Names.isSubdomain(name, s.origin())) return s;
         }
         return null;
     }
 
-    private static int labelCount(Zone z) {
-        return Names.labelCount(z.origin());
-    }
-
     private static String describe(Message query) {
         Question q = query.question();
-        return q == null ? "(no question)" : q.name() + " " + RecordType.toString(q.type());
+        String text = q == null ? "(no question)" : q.name() + " " + RecordType.toString(q.type());
+        return query.header().opcode() == Header.OPCODE_NOTIFY ? "NOTIFY " + text : text;
     }
 }

@@ -109,6 +109,11 @@ public final class NetworkTransport implements Transport {
      * starts and ends with the zone's SOA record.
      */
     public List<ResourceRecord> transfer(Message query, InetSocketAddress server) throws IOException {
+        return transfer(query, server, Integer.MAX_VALUE);
+    }
+
+    /** A zone transfer that gives up past {@code maxRecords}, so a hostile primary cannot exhaust memory. */
+    public List<ResourceRecord> transfer(Message query, InetSocketAddress server, int maxRecords) throws IOException {
         int millis = (int) timeout.toMillis();
         try (Socket socket = new Socket()) {
             socket.connect(server, millis);
@@ -123,6 +128,7 @@ public final class NetworkTransport implements Transport {
                 if (m.rcode() != Rcode.NOERROR) throw new IOException("transfer refused: " + Rcode.toString(m.rcode()));
                 if (m.answers().isEmpty()) throw new IOException("empty transfer message");
                 for (ResourceRecord rr : m.answers()) {
+                    if (records.size() >= maxRecords) throw new IOException("transfer larger than " + maxRecords + " records");
                     records.add(rr);
                     if (rr.type() == RecordType.SOA) soas++;
                 }

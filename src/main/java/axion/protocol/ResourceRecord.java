@@ -34,6 +34,38 @@ public record ResourceRecord(String name, int type, int dnsClass, long ttl, RDat
                 new RData.Unknown(new byte[0]));
     }
 
+    /** Extended DNS Error info code for "Blocked": the server's own blocklist stopped the query (RFC 8914 §4.16). */
+    public static final int EDE_BLOCKED = 15;
+    private static final int EDNS_OPTION_EDE = 15;
+
+    /** An OPT record carrying one Extended DNS Error option (RFC 8914): a code and short text. */
+    public static ResourceRecord optWithError(int udpPayloadSize, boolean dnssecOk, int infoCode, String text) {
+        byte[] extra = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int length = 2 + extra.length;
+        byte[] option = new byte[4 + length];
+        option[0] = (byte) (EDNS_OPTION_EDE >>> 8);
+        option[1] = (byte) EDNS_OPTION_EDE;
+        option[2] = (byte) (length >>> 8);
+        option[3] = (byte) length;
+        option[4] = (byte) (infoCode >>> 8);
+        option[5] = (byte) infoCode;
+        System.arraycopy(extra, 0, option, 6, extra.length);
+        return new ResourceRecord(Names.ROOT, RecordType.OPT, udpPayloadSize, dnssecOk ? DO_BIT : 0, new RData.Unknown(option));
+    }
+
+    /** The Extended DNS Error info code in an OPT record, or -1 if it carries none. */
+    public int extendedError() {
+        if (type != RecordType.OPT || !(data instanceof RData.Unknown u)) return -1;
+        byte[] b = u.data();
+        for (int i = 0; i + 4 <= b.length; ) {
+            int code = ((b[i] & 0xFF) << 8) | (b[i + 1] & 0xFF);
+            int len = ((b[i + 2] & 0xFF) << 8) | (b[i + 3] & 0xFF);
+            if (code == EDNS_OPTION_EDE && len >= 2 && i + 6 <= b.length) return ((b[i + 4] & 0xFF) << 8) | (b[i + 5] & 0xFF);
+            i += 4 + len;
+        }
+        return -1;
+    }
+
     public ResourceRecord withName(String newName) {
         return new ResourceRecord(newName, type, dnsClass, ttl, data);
     }
@@ -64,7 +96,9 @@ public record ResourceRecord(String name, int type, int dnsClass, long ttl, RDat
     @Override
     public String toString() {
         if (type == RecordType.OPT) {
-            return "; EDNS: version 0, udp " + dnsClass + ((ttl & DO_BIT) != 0 ? ", flags: do" : "");
+            int ede = extendedError();
+            return "; EDNS: version 0, udp " + dnsClass + ((ttl & DO_BIT) != 0 ? ", flags: do" : "")
+                    + (ede == EDE_BLOCKED ? "\n; EDE: 15 (Blocked)" : ede >= 0 ? "\n; EDE: " + ede : "");
         }
         return name + "\t" + ttl + "\t" + DnsClass.toString(dnsClass) + "\t" + RecordType.toString(type) + "\t" + data;
     }

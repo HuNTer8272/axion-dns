@@ -95,7 +95,7 @@ class AdminServerTest {
         assertEquals(200, r.statusCode());
         assertTrue(r.headers().firstValue("Content-Type").orElse("").startsWith("text/plain; version=0.0.4"));
         assertTrue(r.body().contains("axion_queries_total{protocol=\"udp\"} 1"), r.body());
-        assertTrue(r.body().contains("axion_zone_records{zone=\"example.test.\"} 3"), r.body());
+        assertTrue(r.body().contains("axion_zone_records{zone=\"example.test.\",source=\"file\"} 3"), r.body());
     }
 
     @Test
